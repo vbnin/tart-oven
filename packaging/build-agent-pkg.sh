@@ -4,14 +4,13 @@
 #   ./packaging/build-agent-pkg.sh
 #
 # Downloads the official openai/tart-guest-agent release, verifies its checksum,
-# re-signs it with a Developer ID Application identity (when available), wraps it
-# in a PKG installer (signed with Developer ID Installer when available), and
-# optionally notarizes the result.
+# and wraps the binary, exactly as downloaded, in a PKG installer.
 #
-# Signing and notarization follow the same pattern as build-pkg.sh: auto-detect
-# identities from Keychain, honour SIGN_PKG/APP_SIGN_IDENTITY/PKG_SIGN_IDENTITY,
-# and use the TartOvenNotarize keychain profile for notarization. Always
-# rebuilds and overwrites packaging/build/; build-pkg.sh reuses that output.
+# The package is intentionally unsigned and never notarized. 'sudo installer' and
+# Install Agent do not check Gatekeeper, and only a quarantined copy opened by
+# double click shows the unidentified-developer warning. The binary keeps its
+# upstream Cirrus Labs signature, so the VM sees Cirrus Labs as the developer.
+# Always rebuilds and overwrites packaging/build/; build-pkg.sh reuses that output.
 #
 # The resulting tart-guest-agent-<version>.pkg installs:
 #   /usr/local/bin/tart-guest-agent
@@ -33,101 +32,6 @@ mkdir -p "$BUILD_DIR"
 
 OUT_PKG="$BUILD_DIR/tart-guest-agent-${AGENT_VERSION}.pkg"
 OUT_LICENSE="$BUILD_DIR/tart-guest-agent-LICENSE.txt"
-
-# Auto-detect Developer ID identities
-# Picks the newest valid certificate of each kind and returns its SHA-1 hash, not
-# its name — a renewed cert has the same name as the one it replaces, which makes
-# codesign/pkgbuild fail with "ambiguous". See lib-signing.sh.
-source "$REPO/packaging/lib-signing.sh"
-pick_developer_id_identity Application; DETECTED_APP_ID="$PICKED_IDENTITY"
-pick_developer_id_identity Installer;   DETECTED_PKG_ID="$PICKED_IDENTITY"
-
-APP_SIGN_IDENTITY="${APP_SIGN_IDENTITY:-$DETECTED_APP_ID}"
-PKG_SIGN_IDENTITY="${PKG_SIGN_IDENTITY:-$DETECTED_PKG_ID}"
-DO_SIGN=false
-DO_NOTARIZE=false
-
-if [ -n "${SIGN_PKG:-}" ]; then
-    if [ "$SIGN_PKG" = "true" ] && [ -n "$APP_SIGN_IDENTITY" ] && [ -n "$PKG_SIGN_IDENTITY" ]; then
-        DO_SIGN=true
-    fi
-elif [ -n "$APP_SIGN_IDENTITY" ] && [ -n "$PKG_SIGN_IDENTITY" ]; then
-    DO_SIGN=true
-elif [ -t 0 ]; then
-    echo ""
-    read -p "Do you want to sign the PKG with Developer ID? [Y/n] " SIGN_ANSWER
-    SIGN_ANSWER=${SIGN_ANSWER:-y}
-    if [[ "$SIGN_ANSWER" =~ ^[Yy]$ ]]; then
-        if [ -n "$DETECTED_APP_ID" ] && [ -n "$DETECTED_PKG_ID" ]; then
-            echo "  Using detected identities:"
-            echo "    App: $(describe_signing_identity "$DETECTED_APP_ID")"
-            echo "    Pkg: $(describe_signing_identity "$DETECTED_PKG_ID")"
-            APP_SIGN_IDENTITY="$DETECTED_APP_ID"
-            PKG_SIGN_IDENTITY="$DETECTED_PKG_ID"
-            DO_SIGN=true
-        else
-            echo "Enter your Apple Developer signing details:"
-            read -p "  Full name (as in certificate): " DEV_NAME
-            read -p "  Team ID: " TEAM_ID
-            APP_SIGN_IDENTITY="Developer ID Application: $DEV_NAME ($TEAM_ID)"
-            PKG_SIGN_IDENTITY="Developer ID Installer: $DEV_NAME ($TEAM_ID)"
-            DO_SIGN=true
-        fi
-    fi
-fi
-
-if [ "$DO_SIGN" = true ]; then
-    echo "==> Signing enabled:"
-    echo "    App binary: $(describe_signing_identity "$APP_SIGN_IDENTITY")"
-    echo "    Installer:  $(describe_signing_identity "$PKG_SIGN_IDENTITY")"
-fi
-
-NOTARY_PROFILE="TartOvenNotarize"
-
-if [ "$DO_SIGN" = true ]; then
-    if [ -n "${NOTARIZE:-}" ] && [ "$NOTARIZE" = "true" ]; then
-        DO_NOTARIZE=true
-    elif [ -t 0 ]; then
-        echo ""
-        read -p "Do you also want to submit for Apple Notarization? [y/N] " NOTARIZE_ANSWER
-        NOTARIZE_ANSWER=${NOTARIZE_ANSWER:-n}
-        if [[ "$NOTARIZE_ANSWER" =~ ^[Yy]$ ]]; then
-            DO_NOTARIZE=true
-        fi
-    fi
-
-    if [ "$DO_NOTARIZE" = true ]; then
-        if ! xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" >/dev/null 2>&1; then
-            TEAM_ID="${TEAM_ID:-}"
-            APPLE_EMAIL="${APPLE_EMAIL:-}"
-            APP_PASSWORD="${APP_PASSWORD:-}"
-            if [ -z "$TEAM_ID" ] || [ -z "$APPLE_EMAIL" ] || [ -z "$APP_PASSWORD" ]; then
-                if [ ! -t 0 ]; then
-                    echo "No stored notarization credentials (keychain profile \"$NOTARY_PROFILE\") and TEAM_ID/APPLE_EMAIL/APP_PASSWORD aren't all set for non-interactive setup." >&2
-                    exit 1
-                fi
-                echo "No stored notarization credentials found (keychain profile \"$NOTARY_PROFILE\")."
-                echo "This is a one-time setup — after this, future runs won't ask again."
-                echo ""
-                [ -z "$TEAM_ID" ] && read -p "  Team ID: " TEAM_ID
-                [ -z "$APPLE_EMAIL" ] && read -p "  Apple ID email: " APPLE_EMAIL
-                if [ -z "$APP_PASSWORD" ]; then
-                    echo "  App-specific password (generate one at https://appleid.apple.com/account/manage):"
-                    read -s -p "  Password: " APP_PASSWORD
-                    echo ""
-                fi
-            fi
-            xcrun notarytool store-credentials "$NOTARY_PROFILE" \
-                --apple-id "$APPLE_EMAIL" \
-                --team-id "$TEAM_ID" \
-                --password "$APP_PASSWORD"
-            unset APP_PASSWORD
-            echo "Credentials stored in the keychain under profile \"$NOTARY_PROFILE\"."
-            echo ""
-        fi
-        echo "==> Notarization enabled (keychain profile: $NOTARY_PROFILE)"
-    fi
-fi
 
 echo ""
 echo "==> Downloading tart-guest-agent ${AGENT_VERSION}…"
@@ -174,14 +78,6 @@ if [ -f LICENSE ]; then
     cp LICENSE "$OUT_LICENSE"
 fi
 
-# Re-sign the binary if signing is enabled
-if [ "$DO_SIGN" = true ]; then
-    echo "==> Re-signing binary with: $(describe_signing_identity "$APP_SIGN_IDENTITY")"
-    codesign --force --options runtime --timestamp --sign "$APP_SIGN_IDENTITY" tart-guest-agent
-    echo "    Verifying signature…"
-    codesign --verify --verbose tart-guest-agent
-fi
-
 echo "==> Assembling payload…"
 PAYLOAD_ROOT="$TEMP_DIR/payload-root"
 mkdir -p "$PAYLOAD_ROOT/usr/local/bin"
@@ -211,17 +107,11 @@ if [ -n "$(xattr -lr "$PAYLOAD_ROOT" 2>/dev/null)" ]; then
 fi
 
 echo "==> Running pkgbuild…"
-PKG_SIGN_ARGS=()
-if [ "$DO_SIGN" = true ]; then
-    PKG_SIGN_ARGS=(--sign "$PKG_SIGN_IDENTITY")
-    echo "    signing PKG with: $(describe_signing_identity "$PKG_SIGN_IDENTITY")"
-else
-    echo ""
-    echo "WARNING: building an UNSIGNED package. 'sudo installer' (and Install Agent)"
-    echo "         work fine; double-clicking it in a guest's Finder may show an"
-    echo "         unidentified-developer warning if the file is quarantined."
-    echo ""
-fi
+echo ""
+echo "NOTE: building an intentionally UNSIGNED package. 'sudo installer' (and Install Agent)"
+echo "      work fine. Double-clicking a quarantined copy in a guest's Finder may show an"
+echo "      unidentified-developer warning. The binary keeps its upstream Cirrus Labs signature."
+echo ""
 
 pkgbuild \
     --root "$PKG_ROOT" \
@@ -229,7 +119,6 @@ pkgbuild \
     --version "$AGENT_VERSION" \
     --scripts "$SCRIPTS_DIR" \
     --install-location "/" \
-    ${PKG_SIGN_ARGS[@]+"${PKG_SIGN_ARGS[@]}"} \
     "$OUT_PKG"
 
 PAYLOAD_FILES=$(pkgutil --payload-files "$OUT_PKG")
@@ -249,17 +138,6 @@ if [ -n "$PAYLOAD_MOUNT" ]; then
 fi
 
 echo "==> PKG built: $OUT_PKG"
-
-# Notarize and staple if enabled
-if [ "$DO_NOTARIZE" = true ]; then
-    echo ""
-    echo "==> Submitting for notarization…"
-    xcrun notarytool submit "$OUT_PKG" --keychain-profile "$NOTARY_PROFILE" --wait
-
-    echo ""
-    echo "==> Stapling notarization ticket…"
-    xcrun stapler staple "$OUT_PKG"
-fi
 
 echo ""
 echo "==> Done: $OUT_PKG"

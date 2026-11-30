@@ -429,6 +429,9 @@ type Manager struct {
 	lastSequential       string                // last VM started in sequential scheduler mode
 	busy                 map[string]bool       // VMs with an op in flight (start/stop)
 	opStart              map[string]time.Time  // when each busy op started (to detect stuck ops)
+	deleting             map[string]bool       // VMs with a tart delete in flight (healStuck leaves their busy flag alone)
+	deleteMu             sync.Mutex            // serialises background deletes from /api/vm/delete, so two slow deletes never hit the disk together
+	deleteWait           time.Duration         // how long /api/vm/delete waits before answering "pending"; 0 = 60 s
 	runningCmds          map[string]*exec.Cmd  // live `tart run` processes
 	agentProbedSinceBoot map[string]bool       // whether execViaAgent has been tried since this VM last (re)started
 	hostnameBusy         map[string]bool       // VMs with a hostname change in flight

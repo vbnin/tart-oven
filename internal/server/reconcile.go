@@ -3,8 +3,13 @@ package server
 import (
 	"log"
 	"os"
+	"strings"
 	"time"
 )
+
+// tartListSlow is how long a successful `tart list` + reconcile may take before
+// it is logged. Normal ticks stay out of the log.
+const tartListSlow = 5 * time.Second
 
 // ---------------------------------------------------------------------------
 // Reconciliation & storage status
@@ -15,11 +20,24 @@ import (
 // for VMs that are genuinely still running. VMs with an op in flight are left
 // alone so we don't clobber a transient starting/stopping state.
 func (m *Manager) reconcile() {
+	start := time.Now()
 	list, err := m.listTart()
 	if err != nil {
-		log.Printf("tart list failed (storage unmounted?): %v", err)
+		// listTart kills tart after 20 s; the kill shows up as "signal: killed".
+		if strings.Contains(err.Error(), "signal: killed") {
+			m.logln("tart list timed out after 20s")
+		} else {
+			m.logln("tart list failed: %v", err)
+		}
 		return
 	}
+	// Deferred calls run last-in first-out: the unlock below runs before this
+	// timing check, which needs m.mu free for logln.
+	defer func() {
+		if took := time.Since(start); took > tartListSlow {
+			m.logln("tart list took %s", took.Round(100*time.Millisecond))
+		}
+	}()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -99,6 +117,11 @@ func (m *Manager) checkStorage() {
 	m.storageMounted = ok
 	m.mu.Unlock()
 	if changed {
+		if ok {
+			m.logln("storage %s: now mounted", p)
+		} else {
+			m.logln("storage %s: now not mounted", p)
+		}
 		m.broadcast()
 	}
 }

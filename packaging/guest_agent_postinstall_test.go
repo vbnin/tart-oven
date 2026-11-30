@@ -111,3 +111,88 @@ func TestPkgBuildRebuildsAStaleAgentPackage(t *testing.T) {
 		t.Error("build-pkg.sh does not rebuild an agent package that is older than guest-agent-postinstall.sh")
 	}
 }
+
+// The agent package is always unsigned and never notarized. The binary keeps the
+// upstream Cirrus Labs signature, and Vincent's Developer ID stays off the VM.
+func TestAgentPackageBuildIsAlwaysUnsigned(t *testing.T) {
+	b, err := os.ReadFile("build-agent-pkg.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(b)
+	for _, banned := range []string{"codesign", "--sign", "notarytool", "stapler", "Developer ID", "lib-signing.sh"} {
+		if strings.Contains(script, banned) {
+			t.Errorf("build-agent-pkg.sh still contains %q; the agent package must be built unsigned", banned)
+		}
+	}
+}
+
+// build-pkg.sh calls the agent build with no signing or notarization settings.
+func TestPkgBuildCallsTheAgentBuildWithoutSigning(t *testing.T) {
+	b, err := os.ReadFile("build-pkg.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	for _, line := range strings.Split(string(b), "\n") {
+		if !strings.Contains(line, `"$REPO/packaging/build-agent-pkg.sh"`) {
+			continue
+		}
+		calls++
+		for _, setting := range []string{"APP_SIGN_IDENTITY", "PKG_SIGN_IDENTITY", "SIGN_PKG", "NOTARIZE"} {
+			if strings.Contains(line, setting) {
+				t.Errorf("the agent build call passes %s: %s", setting, strings.TrimSpace(line))
+			}
+		}
+	}
+	if calls == 0 {
+		t.Error("build-pkg.sh never calls build-agent-pkg.sh")
+	}
+}
+
+// A signed agent package left in packaging/build is rebuilt unsigned, whether or
+// not this build signs the main PKG.
+func TestPkgBuildRebuildsASignedAgentPackage(t *testing.T) {
+	b, err := os.ReadFile("build-pkg.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, line := range strings.Split(string(b), "\n") {
+		if !strings.Contains(line, "pkgutil --check-signature") {
+			continue
+		}
+		found = true
+		if !strings.Contains(line, "Developer ID Installer") {
+			t.Errorf("the signed-package check does not look for Developer ID Installer: %s", strings.TrimSpace(line))
+		}
+		if strings.Contains(line, "DO_SIGN") {
+			t.Errorf("the signed-package check is still tied to DO_SIGN: %s", strings.TrimSpace(line))
+		}
+	}
+	if !found {
+		t.Error("build-pkg.sh does not check whether the agent package is signed")
+	}
+}
+
+// The notary rejects an unsigned installer package nested in the payload, so the
+// Tart Oven PKG ships a kit and its postinstall builds the agent PKG.
+func TestPkgShipsAgentKitNotANestedPackage(t *testing.T) {
+	b, err := os.ReadFile("build-pkg.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), `install -m 644 "$AGENT_PKG"`) {
+		t.Error("build-pkg.sh still ships the unsigned agent PKG inside the payload")
+	}
+	if !strings.Contains(string(b), "guest-agent/kit/tart-guest-agent") {
+		t.Error("build-pkg.sh does not require the agent kit binary")
+	}
+	p, err := os.ReadFile("scripts/postinstall")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(p), "pkgbuild --root") || !strings.Contains(string(p), "$GA/kit/tart-guest-agent") {
+		t.Error("the Tart Oven postinstall does not build the agent PKG from the kit")
+	}
+}

@@ -287,6 +287,9 @@ func (m *Manager) healStuck(maxAge time.Duration) {
 	var cleared []string
 	m.mu.Lock()
 	for name := range m.busy {
+		if m.deleting[name] {
+			continue // a tart delete can outlast maxOpAge; its busy flag stays until it returns
+		}
 		if started, ok := m.opStart[name]; ok && now.Sub(started) > maxAge {
 			delete(m.busy, name)
 			delete(m.opStart, name)
@@ -297,6 +300,55 @@ func (m *Manager) healStuck(maxAge time.Duration) {
 	for _, n := range cleared {
 		m.logln("op on %q exceeded %s; clearing stuck busy flag", n, maxAge)
 	}
+}
+
+// tartDeleteProgressEvery is how often a running tart delete logs that it is
+// still going. A variable so tests can shorten it.
+var tartDeleteProgressEvery = time.Minute
+
+// tartDelete runs `tart delete` with no timeout: a killed delete can leave a
+// half-removed VM folder. While it runs the name is listed in m.deleting so
+// healStuck keeps the caller's busy flag. The duration and the outcome are
+// logged. Callers must NOT hold m.mu.
+func (m *Manager) tartDelete(home, name string) ([]byte, error) {
+	m.mu.Lock()
+	if m.deleting == nil {
+		m.deleting = map[string]bool{}
+	}
+	m.deleting[name] = true
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		delete(m.deleting, name)
+		m.mu.Unlock()
+	}()
+
+	start := time.Now()
+	done := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		ticker := time.NewTicker(tartDeleteProgressEvery)
+		defer ticker.Stop()
+		for n := 1; ; n++ {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				m.logln("delete %s: still running after %d min", name, n)
+			}
+		}
+	}()
+	out, err := m.tartCmd(home, "delete", name).CombinedOutput()
+	close(done)
+	<-stopped // no progress line may follow the result line
+	took := time.Since(start).Round(time.Millisecond)
+	if err != nil {
+		m.logln("delete %s: failed after %s: %v: %s", name, took, err, strings.TrimSpace(string(out)))
+	} else {
+		m.logln("delete %s: done in %s", name, took)
+	}
+	return out, err
 }
 
 // forceRefresh is the manual "Refresh VM status": heal any stuck ops, then

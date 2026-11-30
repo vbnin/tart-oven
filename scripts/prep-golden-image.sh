@@ -45,6 +45,15 @@ exec /bin/sh -c "$c"'
 fi
 echo "Running commands in the guest through $TRANSPORT."
 
+# macOS 27.3 and later replace the Accessibility grant this script sets up, so
+# stop before changing anything. If the version cannot be read, carry on.
+V=$(guest "sw_vers -productVersion" 2>/dev/null || true)
+if [ -n "$V" ] && [ "$(printf '%s\n27.3\n' "$V" | sort -V | head -1)" = "27.3" ]; then
+  echo "This guest runs macOS $V. On macOS 27.3 and later Accessibility is replaced and this script does not apply."
+  echo "In Tart Oven open VM Management, Prepare VM for Jamf, then use Enable Auto-Enrollment Capabilities on Base VM, Run script. It guides each step with a popup on the VM."
+  exit 2
+fi
+
 echo "== Checking autologin =="
 AUTOLOGIN_USER=$(guest "defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null" || true)
 if [ "$AUTOLOGIN_USER" = "$USER_NAME" ]; then

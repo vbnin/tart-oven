@@ -580,9 +580,16 @@ func TestHelpersLiveInQuestionMarkTips(t *testing.T) {
 		`id="prepRequirementsBtn"`, `<template id="prepRequirementsHelp">`, `<h4>Before you run the script</h4>`,
 		`<p class="muted">Auto enroll needs both steps: add your Jamf servers, then run the script once on the base VM. Clones get their own profile at first boot.</p>`,
 		`Keep Screen Sharing open to the VM while this script runs`,
+		`On macOS 27.3 and later it shows popups on the VM`, `On earlier macOS versions it triggers`,
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("index.html missing %q", want)
+		}
+	}
+	// The auto-enroll paragraph no longer carries the timing note or the closing sentence.
+	for _, unwanted := range []string{"it can take 30 seconds to appear", "The script completes once a confirmation popup displays on the VM.", "On earlier versions it triggers"} {
+		if strings.Contains(html, unwanted) {
+			t.Errorf("index.html still has %q", unwanted)
 		}
 	}
 	// The requirements are no longer printed under the title.

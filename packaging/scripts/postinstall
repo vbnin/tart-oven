@@ -23,6 +23,34 @@ for f in /Users/Shared/tart-oven.out.log /Users/Shared/tart-oven.err.log; do
     chmod 666 "$f" 2>/dev/null || true
 done
 
+# Build the unsigned guest agent PKG from the kit (the notary rejects a nested
+# unsigned PKG, so only the Cirrus Labs signed binary ships). Tart Oven stages it
+# into each VM's shared folder.
+GA="/Library/Application Support/Tart Oven/guest-agent"
+if [ -x "$GA/kit/tart-guest-agent" ] && [ -f "$GA/kit/VERSION" ] && [ -x "$GA/kit/postinstall" ]; then
+    GA_VER=$(tr -d '[:space:]' < "$GA/kit/VERSION")
+    GA_TMP=$(mktemp -d /tmp/tartoven-ga.XXXXXX)
+    mkdir -p "$GA_TMP/mnt"
+    mkdir -p "$GA_TMP/root/usr/local/bin" "$GA_TMP/scripts"
+    install -m 755 "$GA/kit/tart-guest-agent" "$GA_TMP/root/usr/local/bin/tart-guest-agent"
+    install -m 755 "$GA/kit/postinstall" "$GA_TMP/scripts/postinstall"
+    # The binary can carry a protected xattr that pkgbuild would store as ._ files,
+    # so build from an xattr-free UDF view of the payload.
+    GA_ROOT="$GA_TMP/root"
+    if hdiutil makehybrid -quiet -o "$GA_TMP/payload.iso" "$GA_TMP/root" -udf -udf-volume-name AGENT_PAYLOAD >/dev/null 2>&1 \
+        && hdiutil attach -quiet -nobrowse -mountpoint "$GA_TMP/mnt" "$GA_TMP/payload.iso" >/dev/null 2>&1; then
+        GA_ROOT="$GA_TMP/mnt"
+    fi
+    if COPYFILE_DISABLE=1 pkgbuild --root "$GA_ROOT" --identifier com.tartoven.guest-agent \
+        --version "$GA_VER" --scripts "$GA_TMP/scripts" --install-location / \
+        "$GA_TMP/tart-guest-agent-$GA_VER.pkg" >/dev/null 2>&1; then
+        mv -f "$GA_TMP/tart-guest-agent-$GA_VER.pkg" "$GA/tart-guest-agent-$GA_VER.pkg"
+        chmod 644 "$GA/tart-guest-agent-$GA_VER.pkg"
+    fi
+    [ "$GA_ROOT" = "$GA_TMP/mnt" ] && hdiutil detach -quiet "$GA_TMP/mnt" >/dev/null 2>&1
+    rm -rf "$GA_TMP"
+fi
+
 # Identify the logged-in console user (if any).
 consoleUser=$(stat -f%Su /dev/console 2>/dev/null)
 if [ -z "$consoleUser" ] || [ "$consoleUser" = "root" ] || [ "$consoleUser" = "loginwindow" ]; then
