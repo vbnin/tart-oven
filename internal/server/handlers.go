@@ -797,12 +797,46 @@ func (m *Manager) routes() *http.ServeMux {
 			writeJSON(w, map[string]string{"error": "stop the VM before deleting it"})
 			return
 		}
-		out, derr := m.deleteVM(name, body.Snapshots, body.Promote)
-		res := map[string]string{"output": out}
-		if derr != nil {
-			res["error"] = derr.Error()
+		// The delete runs in the background, so a large VM on a slow disk
+		// cannot hold the request open. It is serialised with other deletes,
+		// and a VM whose record is already gone is not sent to tart again.
+		type deleteResult struct {
+			out string
+			err error
 		}
-		writeJSON(w, res)
+		done := make(chan deleteResult, 1)
+		go func() {
+			m.deleteMu.Lock()
+			defer m.deleteMu.Unlock()
+			m.mu.Lock()
+			gone := m.vms[name] == nil
+			m.mu.Unlock()
+			if gone {
+				done <- deleteResult{err: fmt.Errorf("%s is already gone", name)}
+				return
+			}
+			out, derr := m.deleteVM(name, body.Snapshots, body.Promote)
+			done <- deleteResult{out: out, err: derr}
+		}()
+
+		waitLimit := m.deleteWait
+		if waitLimit == 0 {
+			waitLimit = 60 * time.Second
+		}
+		select {
+		case res := <-done:
+			reply := map[string]any{"output": res.out}
+			if res.err != nil {
+				reply["error"] = res.err.Error()
+			}
+			writeJSON(w, reply)
+		case <-time.After(waitLimit):
+			m.logln("delete %s: request answered after %s, the delete continues", name, waitLimit)
+			writeJSON(w, map[string]any{
+				"pending": true,
+				"message": name + " is still being deleted. Large VMs on a slow disk can take many minutes. The row updates when it finishes.",
+			})
+		}
 	})
 
 	mux.HandleFunc("/api/vm/get", func(w http.ResponseWriter, r *http.Request) {

@@ -230,7 +230,7 @@ func (m *Manager) finishSnapshot(t *Task, parent, name, mac, comment string, wit
 		}
 	}
 	if err != nil {
-		m.tartCmd(m.storage(), "delete", name).Run() // drop a half-made copy
+		m.tartDelete(m.storage(), name) // drop a half-made copy
 	}
 	_, memErr := os.Stat(filepath.Join(m.storage(), "vms", name, "state.vzvmsave"))
 	m.mu.Lock()
@@ -248,7 +248,7 @@ func (m *Manager) finishSnapshot(t *Task, parent, name, mac, comment string, wit
 	m.save()
 	m.mu.Unlock()
 	if err != nil {
-		m.tartCmd(m.storage(), "delete", name).Run()
+		m.tartDelete(m.storage(), name)
 	}
 	// Reconcile before the task reads as finished, so whoever waits on the task
 	// (the UI, a test) sees the VM list settled, not a reconcile still running
@@ -317,7 +317,7 @@ func (m *Manager) deleteSnapshot(snap string) error {
 	home := m.cfg.VMStoragePath
 	m.mu.Unlock()
 
-	out, err := m.tartCmd(home, "delete", snap).CombinedOutput()
+	out, err := m.tartDelete(home, snap)
 	m.mu.Lock()
 	if err == nil {
 		delete(m.vms, snap)
@@ -402,7 +402,7 @@ func (m *Manager) replaceWithSnapshot(snap string) error {
 		}
 		return err
 	}
-	if out, err := m.tartCmd(home, "delete", aside).CombinedOutput(); err != nil {
+	if out, err := m.tartDelete(home, aside); err != nil {
 		m.logln("restore: could not delete the replaced VM %s: %v: %s", aside, err, strings.TrimSpace(string(out)))
 	}
 
@@ -472,7 +472,24 @@ func (m *Manager) deleteVM(name, snapMode, promote string) (string, error) {
 			return "", fmt.Errorf("%s has %d snapshot(s): choose to delete them too, or to use one as the VM", name, len(snaps))
 		}
 	}
-	out, err := m.tartCmd(m.storage(), "delete", name).CombinedOutput()
+	// The VM is busy for the whole delete, so no other operation can start on
+	// it meanwhile. Its own snapshots are gone by now (or it had none).
+	m.mu.Lock()
+	if m.busy[name] {
+		m.mu.Unlock()
+		return "", fmt.Errorf("%s is busy", name)
+	}
+	m.setBusy(name, true)
+	m.mu.Unlock()
+
+	out, err := m.tartDelete(m.storage(), name)
+	m.mu.Lock()
+	if err == nil {
+		delete(m.vms, name)
+		m.save()
+	}
+	m.setBusy(name, false)
+	m.mu.Unlock()
 	m.reconcile()
 	m.broadcast()
 	if err != nil {

@@ -4,7 +4,7 @@ Tart Oven is a local web console for managing [Tart](https://github.com/openai/t
 
 Tart Oven runs on macOS and manages macOS virtual machines.
 
-Current release: **2.4.0** · [Changelog](CHANGELOG.md)
+Current release: **2.4.1** · [Changelog](CHANGELOG.md)
 
 <p align="center">
   <img src="assets/screenshots/Tart%20Oven%20Screenshot%201.png" alt="Tart Oven screenshot 1" width="900">
@@ -28,13 +28,13 @@ Tart Oven limits the host to two running VMs at a time. Apple's macOS license al
 
 ### 1. Install Tart Oven
 
-Download `TartOven-2.4.0.pkg` from the [release page](https://github.com/vbnin/tart-oven/releases).
+Download `TartOven-2.4.1.pkg` from the [release page](https://github.com/vbnin/tart-oven/releases).
 
 Open the package in Finder or install it from Terminal:
 
 ```sh
 cd "$HOME/Downloads"
-sudo installer -pkg "./TartOven-2.4.0.pkg" -target /
+sudo installer -pkg "./TartOven-2.4.1.pkg" -target /
 ```
 
 The package installs:
@@ -374,10 +374,18 @@ Then:
 
 1. Start the base VM and keep Screen Sharing open to it.
 2. Select it under **Target Running VM**, click **2. Check compatibility** if you want to see where it stands, then **3. Run accessibility script**.
-3. Click **Allow** on the Automation prompt, and turn on "sshd-keygen-wrapper" (over SSH) or the Tart guest agent (when the VM has it) in the Accessibility settings the script opens for you.
-4. Wait for the confirmation dialog on the VM's screen, or the banner in Tart Oven, once both permissions are confirmed. Then stop the base VM.
+3. On macOS 27.2 and earlier, click **Allow** on the Automation prompt, and turn on "sshd-keygen-wrapper" (over SSH) or the Tart guest agent (when the VM has it) in the Accessibility settings the script opens for you. On macOS 27.3 and later, follow the popups the script shows on the VM (see the next section).
+4. Wait for the confirmation dialog on the VM's screen, or the banner in Tart Oven, once the permissions are confirmed. Then stop the base VM.
 
 **2. Check compatibility** shows a VM's current Autologin, Accessibility and Language status at any time (Language is green for any English variant, with the code the VM reports, such as `en-GB`). A check reports Unknown rather than guessing when it can't complete; that is not the same as "not compatible."
+
+#### macOS 27.3 and later
+
+macOS 27.3 replaces the Accessibility permission this script used, and System Settings no longer lets scripts see its Device Management pane. On a 27.3 base VM the same **Run script** button sets up a different path, driven by VoiceOver (Apple's screen reader, controlled with AppleScript from inside the VM). It needs three one-time steps, and each one shows a popup on the VM that says what to click:
+
+1. In VoiceOver Utility, tick **Allow VoiceOver to be controlled with AppleScript** and enter the admin password.
+2. Wait for **Welcome to VoiceOver**. It can take up to 30 seconds to appear. Tick **Do not show this message again**, click **Use VoiceOver**, then click **Done** in the popup. If the welcome window never shows, it was dismissed on an earlier run; just click **Done**.
+3. Click **Allow** when the VM asks to let the process control VoiceOver. The popup for this step appears once the prompt is due.
 
 ### Enrolling automatically
 
@@ -659,8 +667,9 @@ The source-run process stores state in `~/.tart-oven/state.json`.
 To build the installer package for distribution, including the bundled guest agent:
 
 ```sh
-# Build the guest agent PKG (unsigned for development)
-SIGN_PKG=false ./packaging/build-agent-pkg.sh
+# Build the guest agent PKG. It is always unsigned: the binary keeps its upstream
+# Cirrus Labs signature, so none of your own Developer ID ends up on the VM.
+./packaging/build-agent-pkg.sh
 
 # Build the Tart Oven PKG (includes the guest agent)
 ./packaging/build-pkg.sh

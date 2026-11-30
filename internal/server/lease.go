@@ -382,7 +382,13 @@ func (m *Manager) destroyLeasedVM(name string) error {
 	if active {
 		m.doStop(name)
 	}
-	out, derr := m.tartCmd(m.storage(), "delete", name).CombinedOutput()
+	out, derr := m.tartDelete(m.storage(), name)
+	if derr == nil {
+		// Drop the record now, so the check below is right even if tart list fails.
+		m.mu.Lock()
+		delete(m.vms, name)
+		m.mu.Unlock()
+	}
 	m.reconcile()
 	m.mu.Lock()
 	_, stillThere := m.vms[name]

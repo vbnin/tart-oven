@@ -19,7 +19,7 @@
 #
 # The resulting TartOven-<version>.pkg installs:
 #   /Library/Application Support/Tart Oven/tart-oven                                (the binary)
-#   /Library/Application Support/Tart Oven/guest-agent/tart-guest-agent-*.pkg       (guest agent installer)
+#   /Library/Application Support/Tart Oven/guest-agent/kit/                         (signed agent binary; postinstall builds the unsigned agent PKG)
 #   /Library/Application Support/Tart Oven/guest-agent/tart-guest-agent-LICENSE.txt
 #   /Library/LaunchAgents/com.tartoven.agent.plist                                  (auto-start agent)
 #   /usr/local/bin/tart-oven -> the binary                                          (symlink, made by postinstall)
@@ -180,18 +180,15 @@ elif [ "$REPO/packaging/guest-agent-postinstall.sh" -nt "$AGENT_PKG" ] || [ "$RE
     # files; an older package would ship the previous layout.
     echo "    Existing guest agent package is older than its build scripts; rebuilding it…"
     NEED_AGENT_BUILD=true
-elif [ "$DO_SIGN" = true ] && ! pkgutil --check-signature "$AGENT_PKG" 2>/dev/null | grep -q "Developer ID Installer"; then
-    # A leftover unsigned dev build must never ship inside a signed release.
-    echo "    Existing guest agent package is unsigned; rebuilding it signed…"
+elif pkgutil --check-signature "$AGENT_PKG" 2>/dev/null | grep -q "Developer ID Installer"; then
+    # The agent package is always unsigned (it must not carry Vincent's identity
+    # onto the VM), so a signed one left by an older build is rebuilt.
+    echo "    Existing guest agent package is signed; rebuilding it unsigned…"
     NEED_AGENT_BUILD=true
 fi
 if [ "$NEED_AGENT_BUILD" = true ]; then
-    echo "    Building guest agent package ${AGENT_VERSION}…"
-    if [ "$DO_SIGN" = true ]; then
-        AGENT_VERSION="$AGENT_VERSION" SIGN_PKG=true APP_SIGN_IDENTITY="$APP_SIGN_IDENTITY" PKG_SIGN_IDENTITY="$PKG_SIGN_IDENTITY" NOTARIZE="$DO_NOTARIZE" "$REPO/packaging/build-agent-pkg.sh" </dev/null
-    else
-        AGENT_VERSION="$AGENT_VERSION" SIGN_PKG=false "$REPO/packaging/build-agent-pkg.sh" </dev/null
-    fi
+    echo "    Building guest agent package ${AGENT_VERSION} (unsigned)…"
+    AGENT_VERSION="$AGENT_VERSION" "$REPO/packaging/build-agent-pkg.sh" </dev/null
     if [ ! -f "$AGENT_PKG" ]; then
         echo "error: guest agent package was not built" >&2
         exit 1
@@ -205,7 +202,20 @@ install -m 755 "$BUILD/tart-oven" "$ROOT/$APPDIR/tart-oven"
 install -d "$ROOT/Library/LaunchAgents"
 install -m 644 packaging/com.tartoven.agent.plist "$ROOT/Library/LaunchAgents/$LABEL.plist"
 install -d "$ROOT/$APPDIR/guest-agent"
-install -m 644 "$AGENT_PKG" "$AGENT_LICENSE" "$ROOT/$APPDIR/guest-agent/"
+# The notary rejects an unsigned installer package nested in the payload, so the
+# agent PKG is not shipped. The Cirrus Labs signed binary and the agent's
+# postinstall go in a kit, and this PKG's postinstall builds the unsigned agent
+# PKG on the Mac with pkgbuild (so Vincent's identity never reaches the VM).
+KIT_TMP="$(mktemp -d)"
+pkgutil --expand-full "$AGENT_PKG" "$KIT_TMP/exp"
+AGENT_BIN="$(find "$KIT_TMP/exp" -type f -name tart-guest-agent -perm -u+x | head -n 1)"
+[ -n "$AGENT_BIN" ] || { echo "error: no tart-guest-agent binary inside $AGENT_PKG" >&2; exit 1; }
+install -d "$ROOT/$APPDIR/guest-agent/kit"
+install -m 755 "$AGENT_BIN" "$ROOT/$APPDIR/guest-agent/kit/tart-guest-agent"
+install -m 755 "$REPO/packaging/guest-agent-postinstall.sh" "$ROOT/$APPDIR/guest-agent/kit/postinstall"
+printf '%s\n' "$AGENT_VERSION" > "$ROOT/$APPDIR/guest-agent/kit/VERSION"
+install -m 644 "$AGENT_LICENSE" "$ROOT/$APPDIR/guest-agent/"
+rm -rf "$KIT_TMP"
 
 # "Tart Oven.app": a double-click launcher for people who stopped the server and
 # don't use Terminal. It runs `tart-oven open` (start if needed, then open the
@@ -299,7 +309,9 @@ fi
 REQUIRED_FILES=(
     "./Library/Application Support/Tart Oven/tart-oven"
     "./Library/LaunchAgents/$LABEL.plist"
-    "./Library/Application Support/Tart Oven/guest-agent/tart-guest-agent-${AGENT_VERSION}.pkg"
+    "./Library/Application Support/Tart Oven/guest-agent/kit/tart-guest-agent"
+    "./Library/Application Support/Tart Oven/guest-agent/kit/postinstall"
+    "./Library/Application Support/Tart Oven/guest-agent/kit/VERSION"
     "./Library/Application Support/Tart Oven/guest-agent/tart-guest-agent-LICENSE.txt"
 )
 if [ "$INCLUDE_LAUNCHER_APP" = true ]; then

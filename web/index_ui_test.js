@@ -2682,3 +2682,32 @@ test("run with arguments: Suspendable forces No audio on and restores it", () =>
   ctx.sync();
   assert.equal(audio.checked, true);
 });
+
+test("runBulkDelete counts a pending delete apart from done and failed", async () => {
+  const toasts = [];
+  const calls = [];
+  const replies = {
+    a: { output: "" },
+    b: { pending: true, message: "b is still being deleted. The row updates when it finishes." },
+    c: { error: "boom" },
+  };
+  const context = vm.createContext({
+    latest: { vms: ["a", "b", "c"].map(name => ({ name, state: "stopped", busy: false, snapshots: [] })) },
+    selectedVMNames: new Set(["a", "b", "c"]),
+    confirm: () => true,
+    api: async (path, opts) => {
+      calls.push(JSON.parse(opts.body).name);
+      return { json: async () => replies[JSON.parse(opts.body).name] };
+    },
+    toast: (title, msg, type, panel) => { toasts.push({ title, msg, type, panel }); },
+    updateVmSelectionUI: () => {},
+  });
+  vm.runInContext(extractFunction("runBulkDelete"), context);
+  await context.runBulkDelete();
+
+  assert.deepEqual(calls, ["a", "b", "c"], "each selected VM is sent once");
+  assert.equal(toasts.length, 1);
+  assert.equal(toasts[0].type, "bad", "a failure still makes the summary bad");
+  assert.equal(toasts[0].msg, "1 deleted, 1 still deleting, 1 failed: c: boom");
+  assert.deepEqual([...context.selectedVMNames], ["c"], "only the failed VM stays selected; the pending one is not retried");
+});

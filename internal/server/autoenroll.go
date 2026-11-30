@@ -319,7 +319,8 @@ func (m *Manager) copyProfileViaAgent(ctx context.Context, name string, profile 
 // argv or in the "ssh sudo exec" log line.
 //
 // Exits 0 and prints RESULT=ENROLLED on success; a non-zero exit with
-// RESULT=NOT_ENROLLED or RESULT=OOBE_TIMEOUT reports the failure mode.
+// RESULT=NOT_ENROLLED, RESULT=OOBE_TIMEOUT or RESULT=VO_NOT_READY (VoiceOver
+// did not answer on macOS 27.3 and later) reports the failure mode.
 const autoEnrollScript = `#!/bin/bash
 set -u
 IFS= read -r VMPASS
@@ -731,11 +732,667 @@ notice() {
     osascript -l JavaScript /tmp/ae/notice.js "$1" "$2" "$3" >/dev/null 2>&1 || true
   fi
 }
-trap '[ -n "$NOTICE_PID" ] && kill "$NOTICE_PID" 2>/dev/null' EXIT
+# cleanup runs on every exit path: EXIT, and the INT, TERM and HUP traps below,
+# which exit through it. It is idempotent: each step clears its state as it runs.
+# right_restore is looked up by name because the VO block that defines it comes
+# after this point in the script.
+cleanup() {
+  if [ -n "${NOTICE_PID:-}" ]; then
+    kill "$NOTICE_PID" 2>/dev/null
+    NOTICE_PID=""
+  fi
+  if declare -F right_restore >/dev/null; then right_restore; fi
+  # A backup taken but never relaxed (an early exit after right_backup) is not
+  # needed any more, so it is removed rather than left in the root directory.
+  if [ "${RIGHT_BACKED_UP:-0}" = 1 ] && [ "${RIGHT_RELAXED:-0}" = 0 ]; then
+    RIGHT_BACKED_UP=0
+    root rm -f "$RIGHT_BACKUP" 2>/dev/null
+  fi
+  # VoiceOver is stopped whenever this flow used it, even if it was already running
+  # before the flow began (it launches at login on a prepared VM). Quit first, then
+  # killall, then killall -9 once VO_KILL_WAIT_SECS have passed with it still there.
+  if [ "${VO_USED:-0}" = 1 ]; then
+    local i=0
+    VO_USED=0
+    with_timeout 10 osascript -e 'tell application "VoiceOver" to quit' >/dev/null 2>&1
+    if pgrep -x VoiceOver >/dev/null 2>&1; then
+      killall VoiceOver >/dev/null 2>&1
+      while [ "$i" -lt "$VO_KILL_WAIT_SECS" ] && pgrep -x VoiceOver >/dev/null 2>&1; do
+        sleep 1
+        i=$((i + 1))
+      done
+      if pgrep -x VoiceOver >/dev/null 2>&1; then
+        killall -9 VoiceOver >/dev/null 2>&1
+      fi
+    fi
+    if pgrep -x VoiceOver >/dev/null 2>&1; then
+      log "VoiceOver is still running after killall -9"
+    else
+      log "VoiceOver stopped"
+    fi
+  fi
+  if [ "${VO_AUDIO_WAS_MUTED:-}" = false ]; then
+    VO_AUDIO_WAS_MUTED=""
+    osascript -e 'set volume without output muted' >/dev/null 2>&1
+    log "sound restored after the VoiceOver run"
+  fi
+  return 0
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+trap 'exit 141' PIPE
 
 dumpproc() { osascript /tmp/ae/dumpproc.scpt "$1" 2>&1; }
 frontproc() { osascript -e 'tell application "System Events" to name of first process whose frontmost is true' 2>&1; }
+# frontproc_vo is the VO-mode front-app check. It asks LaunchServices, not System
+# Events, so it sends no Apple event at all. lsappinfo prints the name as
+# "LSDisplayName"="Finder"; the name is the text between the last two quotes.
+# Output without two quotes (or none at all) gives an empty name.
+frontproc_vo() {
+  local info
+  info=$(lsappinfo info -only name "$(lsappinfo front 2>/dev/null)" 2>/dev/null)
+  case "$info" in
+    *\"*\"*) info=${info%\"*}; info=${info##*\"} ;;
+    *) info="" ;;
+  esac
+  printf '%s' "$info"
+}
 log() { echo "[$(date +%T)] $*" | tee -a "$LOG"; }
+
+# ---- VO-HELPERS-BEGIN ----
+# VoiceOver helpers. On the macOS 27.3 beta, System Events no longer reaches the
+# Device Management pane, so the script drives System Settings through the
+# VoiceOver cursor instead. Measured on a 27.3 guest: a move needs about 0.5 s
+# before the text under the cursor is current (vomove.scpt waits 0.7 s);
+# "move to first item" does not reposition the cursor; "move into item" on a
+# button traps the cursor until "move out of item".
+cat > /tmp/ae/vostate.scpt << 'EOF'
+on run argv
+  set cursorText to ""
+  set phraseText to ""
+  tell application "VoiceOver"
+    try
+      set cursorText to text under cursor of vo cursor
+    end try
+    try
+      set phraseText to content of last phrase
+    end try
+  end tell
+  if cursorText is missing value then set cursorText to ""
+  if phraseText is missing value then set phraseText to ""
+  return (cursorText as text) & tab & (phraseText as text)
+end run
+EOF
+
+cat > /tmp/ae/vomove.scpt << 'EOF'
+on run argv
+  set dir to item 1 of argv
+  tell application "VoiceOver"
+    if dir is "left" then
+      tell vo cursor to move left
+    else if dir is "right" then
+      tell vo cursor to move right
+    else if dir is "into" then
+      tell vo cursor to move into item
+    else if dir is "out" then
+      tell vo cursor to move out of item
+    else if dir is "action" then
+      tell vo cursor to perform action
+    else
+      error "unknown VoiceOver move: " & dir
+    end if
+  end tell
+  delay 0.7
+end run
+EOF
+
+cat > /tmp/ae/voclick.scpt << 'EOF'
+on run argv
+  set clickKind to item 1 of argv
+  tell application "VoiceOver"
+    set b to bounds of vo cursor
+  end tell
+  set cx to round (((item 1 of b) + (item 3 of b)) / 2)
+  set cy to round (((item 2 of b) + (item 4 of b)) / 2)
+  tell application "VoiceOver"
+    set position of mouse cursor to {cx, cy}
+  end tell
+  delay 0.5
+  tell application "VoiceOver"
+    if clickKind is "once" then
+      tell mouse cursor to click once
+    else if clickKind is "twice" then
+      tell mouse cursor to click twice
+    else
+      error "unknown VoiceOver click: " & clickKind
+    end if
+  end tell
+end run
+EOF
+
+# with_timeout SECS CMD...: runs CMD and kills it after SECS seconds, returning
+# 124 then, or CMD's own status otherwise. Pure bash, because macOS has no
+# timeout(1). The watcher's output goes to /dev/null so it never holds open a
+# caller's $(...) capture, and it sleeps with /bin/sleep so that a stubbed sleep
+# cannot end the watch early.
+with_timeout() {
+  local secs=$1 dir rc pid watcher
+  shift
+  dir=$(mktemp -d) || return 1
+  "$@" &
+  pid=$!
+  ( /bin/sleep "$secs"; : > "$dir/timeout"; kill "$pid" 2>/dev/null ) >/dev/null 2>&1 &
+  watcher=$!
+  wait "$pid" 2>/dev/null
+  rc=$?
+  kill "$watcher" 2>/dev/null
+  wait "$watcher" 2>/dev/null
+  [ -e "$dir/timeout" ] && [ "$rc" -eq 143 ] && rc=124
+  rm -rf "$dir"
+  return "$rc"
+}
+
+# vo_state prints "<text under cursor>TAB<last phrase>" (15 s limit).
+vo_state() { with_timeout 15 osascript /tmp/ae/vostate.scpt 2>/dev/null; }
+vo_text() {
+  local s
+  s=$(vo_state)
+  printf '%s\n' "${s%%$'\t'*}"
+}
+vo_phrase() {
+  local s
+  s=$(vo_state)
+  case $s in
+    *$'\t'*) printf '%s\n' "${s#*$'\t'}" ;;
+  esac
+}
+
+# vo_move DIR: left, right, into, out or action (20 s limit). Errors go to the log.
+vo_move() { with_timeout 20 osascript /tmp/ae/vomove.scpt "$1" 2>>"$LOG"; }
+vo_press() { vo_move action; }
+vo_dblclick() { with_timeout 20 osascript /tmp/ae/voclick.scpt twice 2>>"$LOG"; }
+
+# vo_wait_text PATTERN SECS: looks once a second. Returns 0 as soon as the text
+# or the phrase under the cursor contains PATTERN, 1 after SECS looks.
+vo_wait_text() {
+  local pat=$1 secs=$2 i s
+  for ((i = 0; i < secs; i++)); do
+    s=$(vo_state)
+    if grep -qF -- "$pat" <<< "$s"; then
+      log "VoiceOver: found \"$pat\""
+      return 0
+    fi
+    sleep 1
+  done
+  log "VoiceOver: \"$pat\" not found after $secs s"
+  return 1
+}
+
+# vo_goto_text PATTERN MAXSTEPS: walks the VoiceOver cursor until the text or
+# phrase under it contains PATTERN. Returns 0 when found, 1 after MAXSTEPS reads.
+# It steps into a "scroll area" once, so its rows can be reached, and never into
+# an item whose text says "button" (that traps the cursor). If two moves in a
+# row leave the text unchanged, it steps out of the item and moves right. A read
+# that fails or times out is not a cursor position: it counts as a step, moves
+# nothing, and the walk reads again.
+vo_goto_text() {
+  local pat=$1 max=$2 step s text low prev="" same=0 last=""
+  for ((step = 1; step <= max; step++)); do
+    if ! s=$(vo_state); then
+      log "VoiceOver step $step: the read failed or timed out; reading again without a move"
+      continue
+    fi
+    text=${s%%$'\t'*}
+    if grep -qF -- "$pat" <<< "$s"; then
+      log "VoiceOver: reached \"$pat\" at step $step"
+      return 0
+    fi
+    if [ "$text" = "$prev" ]; then same=$((same + 1)); else same=0; fi
+    prev=$text
+    low=$(printf '%s' "$text" | tr 'A-Z' 'a-z')
+    if [ "$same" -ge 2 ]; then
+      log "VoiceOver step $step: no change on \"$text\"; moving out, then right"
+      vo_move out
+      vo_move right
+      same=0
+      last=right
+    elif [[ $low == *"scroll area"* && $low != *button* && $last != into ]]; then
+      log "VoiceOver step $step: stepping into \"$text\""
+      vo_move into
+      last=into
+    else
+      log "VoiceOver step $step: moving right from \"$text\""
+      vo_move right
+      last=right
+    fi
+  done
+  log "VoiceOver: \"$pat\" not reached in $max steps"
+  return 1
+}
+# Authorization right. On 27.3 the final install asks for the admin password in
+# a system dialog that the guest cannot type into. While the install runs, the
+# right behind that prompt is set to "allow", then put back exactly as it was.
+# cleanup restores it on every exit path, and right_recover_stale undoes a relax
+# that an earlier, interrupted run left behind. The backup sits in a root-owned
+# directory, so a reboot (which empties /tmp) or a user's edit cannot lose or
+# change it. Every file access runs as root (root sh -c for redirects), so the
+# user never holds a write path to it.
+AUTH_RIGHT=com.apple.configurationprofiles.deviceenrollment.install
+RIGHT_DIR=/var/db/tart-oven
+RIGHT_BACKUP=/var/db/tart-oven/right-orig.plist
+RIGHT_BACKUP_SHA=""
+RIGHT_BACKED_UP=0
+RIGHT_RELAXED=0
+RIGHT_SOURCE=""
+VO_STARTED_BY_US=0
+# VO_USED is set once phase2_voiceover has passed the locked-screen check, so from
+# then on cleanup stops VoiceOver. VO_KILL_WAIT_SECS is how long cleanup waits for
+# VoiceOver to exit after killall before it sends killall -9.
+VO_USED=0
+VO_KILL_WAIT_SECS=3
+VO_AUDIO_WAS_MUTED=""
+
+# sudo_prime succeeds when sudo is already allowed without a password, or primes
+# the sudo ticket with VMPASS from stdin. VMPASS is never echoed or logged.
+# Every sudo here is written as "sudo" with the quote right after the word:
+# the app rewrites "sudo" followed by whitespace to add -S -p '' (rewriteSudoForStdin),
+# and a second -S -p makes real sudo fail with a usage error.
+sudo_prime() {
+  if "sudo" -n true 2>/dev/null; then
+    return 0
+  fi
+  printf '%s\n' "$VMPASS" | "sudo" -S -p '' -v 2>/dev/null
+}
+
+# root CMD...: runs CMD as root. stdin is left free for the plist redirects.
+root() { sudo_prime && "sudo" -n "$@"; }
+
+# plist_class reads a plist on stdin and prints the value of its "class" key.
+plist_class() {
+  awk '
+    /<key>class<\/key>/ { want = 1; next }
+    want && /<string>/ {
+      s = $0
+      sub(/.*<string>/, "", s)
+      sub(/<\/string>.*/, "", s)
+      print s
+      exit
+    }
+  '
+}
+
+# plist_class reads a plist on stdin and prints the value of its "class" key.
+plist_class() {
+  awk '
+    /<key>class<\/key>/ { want = 1; next }
+    want && /<string>/ {
+      s = $0
+      sub(/.*<string>/, "", s)
+      sub(/<\/string>.*/, "", s)
+      print s
+      exit
+    }
+  '
+}
+
+# right_current_class prints the class of the right as it is now: user, rule or nothing.
+right_current_class() {
+  root security authorizationdb read "$AUTH_RIGHT" 2>/dev/null | plist_class
+}
+
+# right_builtin_plist prints the built-in copy of the original right. It is what
+# gets written back when no backup survives (a reboot, or a backup that changed).
+right_builtin_plist() {
+  cat << 'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>allow-root</key>
+    <false/>
+    <key>authenticate-user</key>
+    <true/>
+    <key>class</key>
+    <string>user</string>
+    <key>comment</key>
+    <string>This right is used by UserManagement to ask for an admin password.</string>
+    <key>group</key>
+    <string>admin</string>
+    <key>password-only</key>
+    <true/>
+    <key>session-owner</key>
+    <false/>
+    <key>shared</key>
+    <false/>
+    <key>timeout</key>
+    <integer>2147483647</integer>
+    <key>tries</key>
+    <integer>10000</integer>
+    <key>version</key>
+    <integer>1</integer>
+</dict>
+</plist>
+PLIST
+}
+
+# right_write_original writes the original right to the authorization database,
+# from the backup file ($1 = backup) or the built-in copy. The backup is read
+# by root, so its redirect runs as root.
+right_write_original() {
+  if [ "$1" = backup ]; then
+    root sh -c 'security authorizationdb write "$1" < "$2"' sh "$AUTH_RIGHT" "$RIGHT_BACKUP"
+  else
+    right_builtin_plist | root security authorizationdb write "$AUTH_RIGHT"
+  fi
+}
+
+# right_recover_stale runs before a new backup. A right that reads as user needs
+# nothing, and a stale backup beside it is removed. A right that reads as anything
+# else was left relaxed by an interrupted run: it is put back from the backup when
+# the backup is a user right, else from the built-in copy. A right that cannot be
+# read is not known to be relaxed, so nothing is claimed about it.
+right_recover_stale() {
+  local cls
+  cls=$(right_current_class)
+  if [ -z "$cls" ]; then
+    log "cannot read the authorization right (no root access); skipping recovery"
+    return 1
+  fi
+  if [ "$cls" = user ]; then
+    root rm -f "$RIGHT_BACKUP" 2>/dev/null
+    return 0
+  fi
+  log "a previous run left the authorization right relaxed (class $cls)"
+  RIGHT_SOURCE=built-in
+  if [ "$(root cat "$RIGHT_BACKUP" 2>/dev/null | plist_class)" = user ]; then
+    RIGHT_SOURCE=backup
+  fi
+  log "restoring the authorization right from the $RIGHT_SOURCE copy"
+  if right_write_original "$RIGHT_SOURCE" && [ "$(right_current_class)" = user ]; then
+    root rm -f "$RIGHT_BACKUP" 2>/dev/null
+    log "authorization right restored"
+    return 0
+  fi
+  log "COULD NOT RESTORE the authorization right. Run as root: security authorizationdb write $AUTH_RIGHT < $RIGHT_BACKUP"
+  echo "WARNING=RIGHT_NOT_RESTORED"
+  return 1
+}
+
+# right_backup copies the right to RIGHT_BACKUP, in the root-owned directory. Only
+# a right of class user is backed up, so the backup is always the original and
+# never a relaxed copy. Its SHA-256 is kept, so right_restore can tell whether the
+# file is still the one that was taken. On failure the file is deleted and the
+# right must not be relaxed.
+right_backup() {
+  local cls=""
+  if ! root install -d -m 700 -o root "$RIGHT_DIR"; then
+    log "could not create $RIGHT_DIR for the authorization backup; it will not be relaxed"
+    return 1
+  fi
+  if root sh -c 'umask 077; security authorizationdb read "$1" > "$2"' sh "$AUTH_RIGHT" "$RIGHT_BACKUP" 2>/dev/null; then
+    cls=$(root cat "$RIGHT_BACKUP" 2>/dev/null | plist_class)
+  fi
+  if [ "$cls" != user ]; then
+    root rm -f "$RIGHT_BACKUP" 2>/dev/null
+    log "could not back up the authorization right (class \"${cls:-unknown}\"); it will not be relaxed"
+    return 1
+  fi
+  RIGHT_BACKUP_SHA=$(root shasum -a 256 "$RIGHT_BACKUP" 2>/dev/null | cut -d' ' -f1)
+  if [ -z "$RIGHT_BACKUP_SHA" ]; then
+    root rm -f "$RIGHT_BACKUP" 2>/dev/null
+    log "could not hash the authorization backup; it will not be relaxed"
+    return 1
+  fi
+  RIGHT_BACKED_UP=1
+  return 0
+}
+
+# right_relax sets the right to allow. It refuses unless right_backup succeeded.
+right_relax() {
+  if [ "$RIGHT_BACKED_UP" != 1 ]; then
+    log "refusing to relax the authorization right without a backup"
+    return 1
+  fi
+  # RIGHT_RELAXED is set before the write: a write that changes the right and
+  # then fails must still be undone by the cleanup trap.
+  RIGHT_RELAXED=1
+  if root security authorizationdb write "$AUTH_RIGHT" allow; then
+    log "authorization right relaxed until enrollment finishes"
+    return 0
+  fi
+  log "could not relax the authorization right; putting the backup back"
+  right_restore
+  return 1
+}
+
+# right_pick_source sets RIGHT_SOURCE to backup while RIGHT_BACKUP still matches
+# the hash taken when it was made, and to built-in otherwise. It sets a variable
+# rather than printing, so its log lines do not end up in a command substitution.
+right_pick_source() {
+  RIGHT_SOURCE=built-in
+  if [ -z "$RIGHT_BACKUP_SHA" ]; then
+    log "no hash was kept for the authorization backup; using the built-in copy"
+    return 0
+  fi
+  if [ "$(root shasum -a 256 "$RIGHT_BACKUP" 2>/dev/null | cut -d' ' -f1)" = "$RIGHT_BACKUP_SHA" ]; then
+    RIGHT_SOURCE=backup
+    return 0
+  fi
+  log "the authorization backup at $RIGHT_BACKUP is missing or changed since it was taken; using the built-in copy"
+}
+
+# right_restore writes the original right back and checks that the right is user
+# again. It does nothing unless right_relax succeeded. On failure the backup is
+# kept so the right can be restored by hand, and WARNING=RIGHT_NOT_RESTORED is
+# printed so the caller can report it.
+right_restore() {
+  [ "$RIGHT_RELAXED" = 1 ] || return 0
+  right_pick_source
+  if right_write_original "$RIGHT_SOURCE" && [ "$(right_current_class)" = user ]; then
+    RIGHT_RELAXED=0
+    RIGHT_BACKED_UP=0
+    RIGHT_BACKUP_SHA=""
+    root rm -f "$RIGHT_BACKUP" 2>/dev/null
+    log "authorization right restored from the $RIGHT_SOURCE copy"
+    return 0
+  fi
+  log "COULD NOT RESTORE the authorization right. Run as root: security authorizationdb write $AUTH_RIGHT < $RIGHT_BACKUP"
+  echo "WARNING=RIGHT_NOT_RESTORED"
+  return 1
+}
+# ---- VO-HELPERS-END ----
+# ---- VO-PHASE2-BEGIN ----
+# phase2_voiceover installs the profile on macOS 27.3 and later, through VoiceOver.
+# It returns 0 when the install was pressed or was already running, 3 when
+# VoiceOver is not ready, 4 when the profile row is not found, 5 when the install
+# sheet is not reached, 6 when the Install button is not reached, 7 when the
+# authorization right could not be backed up or relaxed and 8 when the VM's screen
+# is locked. On success it leaves the right relaxed: Phase 3 or the EXIT trap puts
+# it back.
+phase2_voiceover() {
+  local attempt ready=0 i m found=0 state_seen="" s t started rc
+  # A locked screen cannot be driven: every VoiceOver call fails, and the readiness
+  # check below would blame VoiceOver. Check first, before anything is touched.
+  if ioreg -n Root -d1 -l 2>/dev/null | grep -q '"CGSSessionScreenIsLocked"=Yes'; then
+    log "The VM's screen is locked, so enrollment cannot drive it."
+    notice "Enrollment failed" "The VM's screen is locked. See /tmp/auto_enroll.log on the guest." 15
+    return 8
+  fi
+  VO_USED=1
+  # Mute the sound before VoiceOver starts. Only a sound that was on is muted, so
+  # cleanup turns it back on only then. An unreadable state is left alone.
+  VO_AUDIO_WAS_MUTED=$(osascript -e 'output muted of (get volume settings)' 2>/dev/null)
+  if [ "$VO_AUDIO_WAS_MUTED" = false ]; then
+    osascript -e 'set volume output muted true' >/dev/null 2>&1
+    log "sound muted for the VoiceOver run"
+  fi
+  if ! pgrep -x VoiceOver >/dev/null 2>&1; then
+    VO_STARTED_BY_US=1
+    log "VoiceOver is not running; starting it"
+    open -a VoiceOver
+    sleep 5
+  else
+    log "VoiceOver was already running"
+  fi
+  for attempt in 1 2 3; do
+    started=$SECONDS
+    with_timeout 20 osascript -e 'tell application "VoiceOver" to return content of last phrase' >/dev/null 2>&1
+    rc=$?
+    if [ "$rc" = 0 ]; then
+      ready=1
+      break
+    fi
+    log "VoiceOver did not answer (attempt $attempt of 3)"
+    # A VoiceOver that started before its AppleScript setting was on answers "return
+    # name" but fails every "content of" call at once (error -1728) until it is
+    # restarted. A fast failure on the first attempt means that, so restart once. A
+    # timeout (124) may be a permission prompt, so it never restarts VoiceOver.
+    if [ "$attempt" = 1 ] && [ "$rc" != 124 ] && [ $((SECONDS - started)) -lt 3 ]; then
+      log "VoiceOver scripting is not active; restarting VoiceOver once"
+      with_timeout 10 osascript -e 'tell application "VoiceOver" to quit' >/dev/null 2>&1
+      killall VoiceOver >/dev/null 2>&1
+      i=0
+      while [ "$i" -lt 5 ] && pgrep -x VoiceOver >/dev/null 2>&1; do
+        sleep 1
+        i=$((i + 1))
+      done
+      open -a VoiceOver
+      VO_STARTED_BY_US=1
+      sleep 5
+    fi
+    sleep 3
+  done
+  if [ "$ready" != 1 ]; then
+    log "VoiceOver is not ready. Run Enable Auto-Enrollment Capabilities on Base VM on the base VM first."
+    notice "Enrollment failed" "VoiceOver is not ready. Run Enable Auto-Enrollment Capabilities on Base VM on the base VM first." 15
+    return 3
+  fi
+
+  log "Phase 2 (VoiceOver): backing up the authorization right"
+  right_recover_stale
+  if ! right_backup; then
+    log "could not back up the authorization right: the guest password saved for this VM is needed for sudo. Enter it in Edit VM, SSH password."
+    return 7
+  fi
+
+  log "Phase 2 (VoiceOver): opening the profile in System Settings"
+  open "x-apple.systempreferences:$PANE_ID"
+  sleep 4
+  open -a "System Settings"
+  open "$HOME/Desktop/mdm_enroll.mobileconfig"
+  sleep 3
+
+  # The alert does not always show. When it does, VoiceOver takes its cursor
+  # within about 4 s, so 12 s is enough to wait for it.
+  # The cursor can sit on the alert's heading or message instead of its OK button,
+  # and a press there does nothing. So walk to "OK default button" first, and press
+  # only when it is reached.
+  if vo_wait_text "Profile Downloaded" 12; then
+    if vo_goto_text "OK default button" 6; then
+      vo_press
+      sleep 2
+    else
+      log "the OK default button was not reached in 6 steps; not pressing"
+    fi
+  else
+    log "no \"Profile Downloaded\" alert; continuing"
+  fi
+
+  if ! vo_goto_text "Profile not installed" 40; then
+    # A late alert can hold the cursor. If it does, reach its OK button, press it
+    # and walk again once.
+    s=$(vo_state)
+    case $s in
+      *"Profile Downloaded"* | *"OK default button"*)
+        log "the Profile Downloaded alert came late and holds the cursor; pressing its OK button, then walking again"
+        if vo_goto_text "OK default button" 6; then
+          vo_press
+          sleep 2
+        else
+          log "the OK default button was not reached in 6 steps; not pressing"
+        fi
+        if ! vo_goto_text "Profile not installed" 40; then
+          log "the MDM profile row was not found after the late alert was handled"
+          return 4
+        fi
+        ;;
+      *)
+        log "the MDM profile row was not found"
+        return 4
+        ;;
+    esac
+  fi
+
+  if ! right_relax; then
+    log "the authorization right could not be relaxed; the install would stop at the admin password"
+    return 7
+  fi
+
+  # Select the row, then double-click it. If the sheet does not show after the
+  # first double-click, double-click once more before giving up.
+  vo_press
+  sleep 1
+  vo_dblclick
+  if ! vo_wait_text "Are you sure you want to install this profile" 20; then
+    log "the install sheet did not show after the first double-click; double-clicking once more"
+    vo_dblclick
+    if ! vo_wait_text "Are you sure you want to install this profile" 20; then
+      log "the install sheet was not reached"
+      return 5
+    fi
+  fi
+  vo_press
+
+  # The unsigned-profile warning, or the install already running, shows within 15 s.
+  for ((i = 0; i < 15; i++)); do
+    s=$(vo_state)
+    if grep -qF "author of this profile is unknown" <<< "$s"; then
+      state_seen=warning
+      break
+    fi
+    if grep -qF "Installing profile" <<< "$s" || profiles status -type enrollment 2>&1 | grep -q "MDM enrollment: Yes"; then
+      state_seen=installing
+      break
+    fi
+    sleep 1
+  done
+  case $state_seen in
+    warning)
+      log "unsigned-profile warning: moving the cursor to the Install button"
+      for ((m = 0; m <= 4; m++)); do
+        t=$(vo_text)
+        case $t in
+          "Install button"*)
+            found=1
+            break
+            ;;
+        esac
+        [ "$m" -lt 4 ] || break
+        vo_move left
+      done
+      if [ "$found" != 1 ]; then
+        log "the Install button was not reached"
+        return 6
+      fi
+      vo_press
+      ;;
+    installing)
+      log "no unsigned-profile warning: the install is already running"
+      ;;
+    *)
+      log "neither the unsigned-profile warning nor the install showed within 15 s; the enrollment check decides"
+      ;;
+  esac
+
+  s=$(vo_state)
+  if grep -qF "Password secure text field" <<< "$s"; then
+    log "the admin password prompt appeared although the authorization right was relaxed; the install cannot continue"
+  fi
+  return 0
+}
+# ---- VO-PHASE2-END ----
 
 # wait_for_real_sheet waits for the profile sheet that carries the final
 # Install button, after the bootstrap step has fetched the real profile from
@@ -800,6 +1457,14 @@ try_generic_continue() {
   return 1
 }
 
+# VO_MODE is decided before Phase 1, because the front-app check depends on it.
+# macOS 27.3 and later run Phase 2 through VoiceOver (phase2_voiceover). In that
+# mode no step may send an Apple event to System Events, which would make macOS
+# ask for consent that the base VM prep never grants. Older versions keep the
+# System Events steps in the else branch of Phase 2.
+VO_MODE=0
+if [ "$(printf '%s\n27.3\n' "$(sw_vers -productVersion)" | sort -V | head -1)" = "27.3" ]; then VO_MODE=1; fi
+
 # ---------- Phase 1: OOBE / Setup Assistant, if the guest is mid-first-boot ----------
 # macOS only re-runs this at all when --random-serial gives the guest a
 # hardware identity it has never seen (and doesn't on macOS 27+, per Apple's
@@ -810,12 +1475,14 @@ notice "Enrollment in progress" "Tart Oven is setting up this Mac. Please leave 
 log "Phase 1: checking for Setup Assistant OOBE"
 OOBE_DONE=0
 for i in $(seq 1 75); do
-  FRONT=$(frontproc)
+  if [ "$VO_MODE" = "1" ]; then FRONT=$(frontproc_vo); else FRONT=$(frontproc); fi
   if [ "$FRONT" != "Setup Assistant" ]; then
     log "Setup Assistant not frontmost (front=$FRONT) - OOBE done or not present"
     OOBE_DONE=1
     break
   fi
+  # The VoiceOver path cannot click through Setup Assistant, so stop here.
+  [ "$VO_MODE" = "1" ] && { log "Setup Assistant is showing; finish it before enrolling."; echo "RESULT=OOBE_TIMEOUT"; exit 2; }
 
   WINCOUNT=$(osascript -e 'tell application "System Events" to count windows of process "Setup Assistant"' 2>&1)
   if [ "$WINCOUNT" = "2" ]; then
@@ -891,6 +1558,37 @@ if [ "$OOBE_DONE" != "1" ]; then
 fi
 
 # ---------- Phase 2: Device Management - install the profile via the "+" flow ----------
+# macOS 27.3 and later run Phase 2 through VoiceOver (phase2_voiceover); older
+# versions keep the System Events steps in the else branch below. VO_MODE is set
+# above Phase 1.
+if [ "$VO_MODE" = "1" ]; then
+  notice "Enrollment in progress" "Installing the MDM profile."
+  PANE_ID=com.apple.Profiles-Settings.extension
+  log "Phase 2 (VoiceOver): Device Management pane $PANE_ID"
+  phase2_voiceover
+  P2=$?
+  if [ "$P2" = 3 ]; then
+    right_restore
+    echo "RESULT=VO_NOT_READY"
+    exit 3
+  fi
+  if [ "$P2" = 8 ]; then
+    right_restore
+    echo "RESULT=SCREEN_LOCKED"
+    exit 4
+  fi
+  if [ "$P2" != 0 ]; then
+    case "$P2" in
+      4) notice "Enrollment failed" "The profile row was not found. See /tmp/auto_enroll.log on the guest." 15 ;;
+      5) notice "Enrollment failed" "The install sheet did not open. See /tmp/auto_enroll.log on the guest." 15 ;;
+      6) notice "Enrollment failed" "The Install button was not found. See /tmp/auto_enroll.log on the guest." 15 ;;
+      7) notice "Enrollment failed" "The authorization right could not be saved. See /tmp/auto_enroll.log on the guest." 15 ;;
+    esac
+    right_restore
+    echo "RESULT=NOT_ENROLLED"
+    exit 1
+  fi
+else
 notice "Enrollment in progress" "Installing the MDM profile."
 log "Phase 2: navigating to Device Management"
 open "x-apple.systempreferences:com.apple.preferences.configurationprofiles"
@@ -976,6 +1674,7 @@ if [ "$GOT_PROMPT" = "1" ]; then
 else
   log "No password prompt appeared - profile may have failed to install earlier"
 fi
+fi
 
 sleep 3
 
@@ -985,6 +1684,7 @@ for i in $(seq 1 20); do
   STATUS=$(profiles status -type enrollment 2>&1)
   if echo "$STATUS" | grep -q "MDM enrollment: Yes"; then
     log "ENROLLED: $STATUS"
+    right_restore
     notice "Enrollment complete" "This Mac is enrolled in MDM." 10
     echo "RESULT=ENROLLED"
     exit 0
@@ -993,7 +1693,9 @@ for i in $(seq 1 20); do
 done
 
 log "Timed out. Final status: $(profiles status -type enrollment 2>&1)"
-dumpproc "System Settings" | grep -i "fail\|expired" | tee -a "$LOG"
+right_restore
+# dumpproc reads the System Settings window through System Events, so VO mode skips it.
+[ "$VO_MODE" = "1" ] || dumpproc "System Settings" | grep -i "fail\|expired" | tee -a "$LOG"
 notice "Enrollment failed" "This Mac is not enrolled in MDM. See /tmp/auto_enroll.log on the guest." 15
 echo "RESULT=NOT_ENROLLED"
 exit 1
@@ -1110,6 +1812,8 @@ func (m *Manager) autoEnroll(t *Task, name, profileID string) error {
 	m.broadcast()
 
 	if strings.Contains(res.Stdout, "RESULT=ENROLLED") {
+		// Set MDMEnrolled before the restore check below: the enrollment is real
+		// even when the authorization right could not be put back.
 		// Belt-and-suspenders alongside refreshMDMStatus's own guest probe
 		// above: set this directly from the script's own success signal so
 		// doRun's "skip if vm.MDMEnrolled" guard (the thing that stops this
@@ -1122,12 +1826,37 @@ func (m *Manager) autoEnroll(t *Task, name, profileID string) error {
 		m.save()
 		m.mu.Unlock()
 		m.broadcast()
+	}
+	return enrollResultError(res.Stdout, res.Error)
+}
+
+// enrollResultError turns the enrollment script's output into the error
+// autoEnroll returns. It returns nil only for RESULT=ENROLLED. The RESULT codes
+// come before execError: the script exits non-zero with a RESULT line, and the
+// specific message is the useful one.
+func enrollResultError(stdout string, execError string) error {
+	if strings.Contains(stdout, "WARNING=RIGHT_NOT_RESTORED") {
+		// The script left the authorization right relaxed. Say so even when
+		// enrollment succeeded, with the command that puts it back by hand.
+		const fix = "restore it on the guest as root: security authorizationdb write com.apple.configurationprofiles.deviceenrollment.install < /var/db/tart-oven/right-orig.plist"
+		if strings.Contains(stdout, "RESULT=ENROLLED") {
+			return errors.New("enrolled, but the authorization right com.apple.configurationprofiles.deviceenrollment.install could not be restored; " + fix)
+		}
+		return errors.New("the enrollment did not complete, and the authorization right com.apple.configurationprofiles.deviceenrollment.install could not be restored; " + fix)
+	}
+	switch {
+	case strings.Contains(stdout, "RESULT=ENROLLED"):
 		return nil
+	case strings.Contains(stdout, "RESULT=VO_NOT_READY"):
+		return errors.New("this base VM is not set up for auto enroll with VoiceOver: open VM Management, Prepare VM for Jamf, and run Enable Auto-Enrollment Capabilities on Base VM on the base VM first")
+	case strings.Contains(stdout, "RESULT=SCREEN_LOCKED"):
+		return errors.New("the VM's screen is locked, so enrollment cannot drive it. Unlock the VM (for example from Screen Sharing or its window) and run Auto Enroll again. A VM that starts with nobody at the screen can lock right after autologin")
+	case strings.Contains(stdout, "RESULT=OOBE_TIMEOUT"):
+		return errors.New("Setup Assistant did not finish in time")
+	case execError != "":
+		return fmt.Errorf("enrollment script failed: %s", execError)
 	}
-	if res.Error != "" {
-		return fmt.Errorf("enrollment script failed: %s", res.Error)
-	}
-	return fmt.Errorf("enrollment did not complete — see the task log")
+	return errors.New("enrollment did not complete — see the task log")
 }
 
 // waitForState polls until the VM reaches want or the deadline/ctx expires.

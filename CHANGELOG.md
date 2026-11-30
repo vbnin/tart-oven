@@ -12,6 +12,28 @@ A few terms appear throughout:
 - **MDM / Jamf Pro** — the system that manages enrolled Macs. Tart Oven can prepare
   a VM for enrollment and report whether a guest is enrolled.
 
+## 2.4.1 (2026-11-30)
+
+### Added
+
+- **Auto Enroll VM works on macOS 27.3 and later.** The enrollment script now drives System Settings through VoiceOver on those guests, because macOS 27.3 hides the Device Management pane from other scripts. It adds the profile from the Desktop, goes through the install screens, and for the length of the install it switches one macOS authorization right to allow so no admin password has to be typed. The original is saved first and restored when enrollment ends, also on failure. macOS 27.2 and earlier use the same script as before.
+- **Auto Enroll stops with a clear message when the VM's screen is locked.** On macOS 27.3 a VM that starts with nobody at the screen can lock itself, and the enrollment script cannot drive a locked screen. It now says so ("the VM's screen is locked") instead of failing in a later step. Unlock the VM and run Auto Enroll again.
+- **Base VM preparation for macOS 27.3 and later guides you with popups on the VM.** **Enable Auto-Enrollment Capabilities on Base VM** now asks for the three one-time steps VoiceOver needs (tick the AppleScript option in VoiceOver Utility, dismiss the welcome window, click Allow) and moves on as soon as each is done. **Check compatibility** reports Accessibility from that VoiceOver setting on 27.3 and later. The popups follow the order of the actions: the welcome window step says it can take 30 seconds and waits for **Done**, and the Allow popup appears when the prompt is due. Auto Enroll now always stops VoiceOver when it finishes, also when it was already running.
+
+### Changed
+
+- **The activity log shows download and install progress on one line.** An IPSW download and the macOS install used to add a new line for every percent. The percentage now updates in place, so the log stays short. Other lines are untouched.
+- **The guest agent package no longer carries your Developer ID.** Tart Oven used to re-sign the agent binary and sign the package with your own certificates. The package is now always unsigned and the binary keeps its upstream signature from Cirrus Labs, Inc. `sudo installer` and **Install Agent** work as before. Installing it over a running agent needs a guest restart, and the agent's developer identity changes, so run **Enable Auto-Enrollment Capabilities on Base VM** again on base VMs prepared with the old agent.
+
+### Fixed
+
+- **Deleting a VM no longer holds the browser open.** A delete that takes longer than a minute now answers "still being deleted" and finishes in the background. The VM row updates when it is done. Bulk delete reports how many VMs are still deleting.
+- **Auto Enroll no longer asks for a System Events permission on macOS 27.3 and later.** The first step looked at the front app through System Events on every macOS version, which showed an Allow prompt on VMs prepared with the new base VM script. It now uses a check that needs no permission.
+- **The base VM script no longer waits forever for the VoiceOver Allow prompt.** VoiceOver starts at login on a prepared VM and ignores the AppleScript setting until it is restarted, so the script's check failed at once and the prompt never appeared. The script now restarts VoiceOver, and Auto Enroll restarts it once if needed.
+- **A deleted VM leaves the list at once.** Before, a VM could stay in the Dashboard if `tart list` failed right after the delete, until the next refresh.
+- **Delete steps show in the Tart logs.** Each `tart delete` logs how long it took, or why it failed. A delete still running logs a line every minute. Storage mounting and unmounting is logged too. A `tart list` timeout now says so, instead of "storage unmounted?".
+- **Auto Enroll opens Device Management on macOS 27.3 and later.** The enrollment script opened the old Device Management pane ID, which now shows Printers. It now picks the pane by the guest's macOS version.
+
 ## 2.4.0 (2026-11-22)
 
 ### Added

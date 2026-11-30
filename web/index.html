@@ -1230,7 +1230,7 @@
         <h3 id="jamfStep2Title">Enable Auto-Enrollment Capabilities on Base VM</h3>
       </div>
       <p class="muted" style="margin: 0 0 10px 0;">This script prepares a base VM to support the Auto Enrollment VM feature on new VMs cloned from it. Run it once on the base VM, before you clone it: without it, auto enroll fails on every clone.</p>
-      <p class="muted" style="margin: 0 0 10px 0;">Keep Screen Sharing open to the VM while this script runs as it triggers a one-time TCC permission prompt to enable "sshd-keygen-wrapper" in Privacy settings. The script completes once a confirmation popup displays on the VM.</p>
+      <p class="muted" style="margin: 0 0 10px 0;">Keep Screen Sharing open to the VM while this script runs. On macOS 27.3 and later it shows popups on the VM that guide three one-time steps: a tick in VoiceOver Utility, the VoiceOver welcome window, and an Allow prompt. On earlier macOS versions it triggers a one-time permission prompt to enable "sshd-keygen-wrapper" (or the Tart guest agent) in Privacy settings.</p>
       <div class="grid grid-compact" style="margin-bottom: 12px;">
         <div class="field">
           <label>Target Running VM</label>
@@ -3402,6 +3402,7 @@ async function confirmDeleteVm() {
     const res = await api("/api/vm/delete", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, snapshots: choice, promote }) });
     const d = await res.json();
     if (d.error) toast("Delete failed", d.error, "bad");
+    else if (d.pending) toast("Delete", d.message, "", "panel-tart-logs");
     else toast("Delete", choice === "promote" ? name + " now runs from " + promote + "." : name + " and its snapshots deleted.", "", "panel-tart-logs");
   } catch (e) { toast("Delete failed", e.message, "bad"); }
 }
@@ -3428,6 +3429,7 @@ async function deleteVMFromRow(name) {
     const res = await api("/api/vm/delete", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }) });
     const d = await res.json();
     if (d.error) toast("Delete failed", d.error, "bad");
+    else if (d.pending) toast("Delete", d.message, "", "panel-tart-logs");
     else toast("Delete", name + " deleted.", "", "panel-tart-logs");
   } catch (e) { toast("Delete failed", e.message, "bad"); }
 }
@@ -3508,17 +3510,23 @@ async function runBulkDelete() {
   if (skipped.length) text += "\n\nSkipped (stop them first): " + skipped.map(v => v.name).join(", ");
   text += "\n\nThis cannot be undone.";
   if (!confirm(text)) return;
-  const done = [], failed = [], failedNames = [];
+  const done = [], failed = [], failedNames = [], pending = [];
   for (const vm of runnable) {
     try {
       const res = await api("/api/vm/delete", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: vm.name, snapshots: "delete" }) });
       const d = await res.json();
-      if (d.error) { failed.push(vm.name + ": " + d.error); failedNames.push(vm.name); } else done.push(vm.name);
+      // A pending reply means the server is still deleting. It is neither done nor failed,
+      // and it leaves the selection so a second click can't start another delete for it.
+      if (d.error) { failed.push(vm.name + ": " + d.error); failedNames.push(vm.name); }
+      else if (d.pending) pending.push(vm.name);
+      else done.push(vm.name);
     } catch (e) { failed.push(vm.name + ": " + e.message); failedNames.push(vm.name); }
   }
   selectedVMNames = new Set(failedNames);
   updateVmSelectionUI();
-  if (failed.length) toast("Delete", done.length + " deleted, " + failed.length + " failed: " + failed.join("; "), "bad", "panel-tart-logs");
+  const stillDeleting = pending.length ? ", " + pending.length + " still deleting" : "";
+  if (failed.length) toast("Delete", done.length + " deleted" + stillDeleting + ", " + failed.length + " failed: " + failed.join("; "), "bad", "panel-tart-logs");
+  else if (pending.length) toast("Delete", done.length + " deleted" + stillDeleting + ". The row updates when it finishes.", "", "panel-tart-logs");
   else toast("Delete", done.length + " VM" + (done.length === 1 ? "" : "s") + " deleted.", "", "panel-tart-logs");
 }
 
