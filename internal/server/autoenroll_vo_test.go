@@ -32,6 +32,19 @@ func voBlock(t *testing.T) string {
 // moves in the order they were made.
 func runVOHarness(t *testing.T, queue []string, body string) (string, []string) {
 	t.Helper()
+	harness, movesFile := voHarness(t, queue, "", body)
+	out, err := exec.Command("/bin/bash", "-c", harness).CombinedOutput()
+	if err != nil {
+		t.Fatalf("harness: %v\n%s", err, out)
+	}
+	return string(out), readVOMoves(t, movesFile)
+}
+
+// voHarness builds the bash harness that runVOHarness runs and returns it with
+// the path of its moves file. prologue, if any, is inserted right after set -u,
+// where the real script starts.
+func voHarness(t *testing.T, queue []string, prologue, body string) (string, string) {
+	t.Helper()
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "ae"), 0o700); err != nil {
 		t.Fatal(err)
@@ -43,7 +56,7 @@ func runVOHarness(t *testing.T, queue []string, body string) (string, []string) 
 	movesFile := filepath.Join(dir, "moves")
 	callsFile := filepath.Join(dir, "calls")
 	harness := `set -u
-LOG="` + filepath.Join(dir, "log") + `"
+` + prologue + `LOG="` + filepath.Join(dir, "log") + `"
 VOQUEUE="` + queueFile + `"
 VOCALLS="` + callsFile + `"
 MOVES="` + movesFile + `"
@@ -67,10 +80,12 @@ osascript() {
 ` + scriptOneLine(t, "log() {") + strings.ReplaceAll(voBlock(t), "/tmp/ae", filepath.Join(dir, "ae")) + `
 ` + body + `
 `
-	out, err := exec.Command("/bin/bash", "-c", harness).CombinedOutput()
-	if err != nil {
-		t.Fatalf("harness: %v\n%s", err, out)
-	}
+	return harness, movesFile
+}
+
+// readVOMoves returns the non-empty lines of a harness moves file, in order.
+func readVOMoves(t *testing.T, movesFile string) []string {
+	t.Helper()
 	raw, err := os.ReadFile(movesFile)
 	if err != nil {
 		t.Fatal(err)
@@ -81,7 +96,52 @@ osascript() {
 			moves = append(moves, line)
 		}
 	}
-	return string(out), moves
+	return moves
+}
+
+// runVOPromptStreams runs vo_state into the "wants access" prompt with the given
+// prologue in front, and returns what the run wrote to stdout and to stderr.
+func runVOPromptStreams(t *testing.T, prologue string) (string, string) {
+	t.Helper()
+	harness, _ := voHarness(t, []string{
+		"Msg\twants access to control VoiceOver",
+		"Don't Allow button\t",
+		"Allow default button\t",
+	}, prologue, `s=$(vo_state); echo "state=$s"`)
+	var stdout, stderr bytes.Buffer
+	cmd := exec.Command("/bin/bash", "-c", harness)
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("harness: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+	}
+	return stdout.String(), stderr.String()
+}
+
+// The prompt's log line is written with >&2 by vo_allow_prompt. Without the
+// script's "exec 2>&1" it goes to stderr, which the Go side appends after all of
+// stdout, so it shows at the very end of the task log. With the line in front it
+// must land on stdout, in order with the other log lines, and the $(vo_state)
+// capture must still hold only the state text.
+func TestVOAllowPromptLogLineStaysOnStdout(t *testing.T) {
+	const line = "macOS asks to let tart-guest-agent control VoiceOver"
+	if i, j := strings.Index(autoEnrollScript, "\nexec 2>&1\n"), strings.Index(autoEnrollScript, "\nlog() {"); i < 0 || j < 0 || i > j {
+		t.Fatal("autoEnrollScript must run exec 2>&1 right after set -u, before log() is defined")
+	}
+	// Control: with no prologue the prompt line really does go to stderr.
+	if plainOut, plainErr := runVOPromptStreams(t, ""); !strings.Contains(plainErr, line) || strings.Contains(plainOut, line) {
+		t.Fatalf("control run without exec 2>&1: want the prompt line on stderr only\nstdout:\n%s\nstderr:\n%s", plainOut, plainErr)
+	}
+	stdout, stderr := runVOPromptStreams(t, scriptOneLine(t, "exec 2>&1"))
+	if !strings.Contains(stdout, line) {
+		t.Errorf("the prompt line is not on stdout:\nstdout:\n%s\nstderr:\n%s", stdout, stderr)
+	}
+	if strings.Contains(stderr, line) {
+		t.Errorf("the prompt line is still on stderr:\nstdout:\n%s\nstderr:\n%s", stdout, stderr)
+	}
+	if !strings.Contains(stdout, "state=Allow default button") {
+		t.Errorf("the $(vo_state) capture is not the state text alone:\n%s", stdout)
+	}
 }
 
 // scriptOneLine returns the one line of autoEnrollScript that starts with prefix,
@@ -341,6 +401,9 @@ func authScriptWith(t *testing.T, dir string, rawSection string, inSubshell bool
 	prelude := `set -u
 VMPASS=test-pass
 DIR="` + dir + `"
+# The login helper's plist. It is missing unless a test creates it, so the host's
+# /Library/LaunchAgents is never read.
+VO_OFF_AGENT="$DIR/voiceover-off.plist"
 AUTHSTATE="$DIR/state"
 LOG="$DIR/log"
 CALLS="$DIR/calls"
@@ -964,7 +1027,22 @@ type phase2Opts struct {
 	failRead   bool     // the security read fails, so the right cannot be read or backed up
 	audioMuted string   // what "output muted" reads as: "true", "false", or "" for an unreadable state
 	locked     bool     // ioreg reports the session as locked (CGSSessionScreenIsLocked=Yes)
-	after      string   // bash run after phase2_voiceover returns, inside the subshell
+	// lockedChecks > 0: ioreg reports the session as locked for the first
+	// lockedChecks calls and as unlocked after that. The calls are counted in
+	// <dir>/ioreg-calls. It takes the place of locked.
+	lockedChecks int
+	// sessionEmpty > 0: lsappinfo names no front app for the first sessionEmpty
+	// frontproc_vo checks (the login session is still loading), then Finder.
+	// The checks are counted in <dir>/lsappinfo-calls.
+	sessionEmpty int
+	// voStartsAfter > 0: pgrep finds no VoiceOver for the first voStartsAfter
+	// calls, then VoiceOver appears by itself (as it does at login). The calls
+	// are counted in <dir>/pgrep-calls.
+	voStartsAfter int
+	// loginHelper: the login helper's plist is installed (VO_OFF_AGENT exists), so
+	// VoiceOver is expected to be closed at login and the autostart wait is skipped.
+	loginHelper bool
+	after       string // bash run after phase2_voiceover returns, inside the subshell
 }
 
 // phase2Result is what one run left behind.
@@ -1004,6 +1082,11 @@ func runPhase2(t *testing.T, o phase2Opts) phase2Result {
 			t.Fatal(err)
 		}
 	}
+	if o.loginHelper {
+		if err := os.WriteFile(filepath.Join(dir, "voiceover-off.plist"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if o.stuck {
 		if err := os.WriteFile(filepath.Join(dir, "vo-stuck"), nil, 0o600); err != nil {
 			t.Fatal(err)
@@ -1018,6 +1101,16 @@ func runPhase2(t *testing.T, o phase2Opts) phase2Result {
 	}
 	lockStubs := `ioreg() { ` + lockedLine + `; }
 `
+	if o.lockedChecks > 0 {
+		lockStubs = fmt.Sprintf(`ioreg() {
+  local n=0
+  if [ -e "$DIR/ioreg-calls" ]; then n=$(cat "$DIR/ioreg-calls"); fi
+  n=$((n + 1))
+  echo "$n" > "$DIR/ioreg-calls"
+  if [ "$n" -le %d ]; then echo '"CGSSessionScreenIsLocked"=Yes'; fi
+}
+`, o.lockedChecks)
+	}
 	// The open stub also records "open -a VoiceOver" in the calls file, next to the
 	// quits and killalls, so a test can check the order of a restart. A start brings
 	// VoiceOver up (vo-up), as a real start does.
@@ -1029,6 +1122,32 @@ func runPhase2(t *testing.T, o phase2Opts) phase2Result {
   fi
 }
 `
+	// lsappinfo is always stubbed, so frontproc_vo never asks the host's real session.
+	frontStubs := fmt.Sprintf(`lsappinfo() {
+  case "$1" in
+    front) echo 'ASN:0x0-0x1:' ;;
+    info)
+      local n=0
+      if [ -e "$DIR/lsappinfo-calls" ]; then n=$(cat "$DIR/lsappinfo-calls"); fi
+      n=$((n + 1))
+      echo "$n" > "$DIR/lsappinfo-calls"
+      if [ "$n" -gt %d ]; then echo '"LSDisplayName"="Finder"'; fi
+      ;;
+  esac
+}
+`, o.sessionEmpty)
+	pgrepStubs := ""
+	if o.voStartsAfter > 0 {
+		pgrepStubs = fmt.Sprintf(`pgrep() {
+  local n=0
+  if [ -e "$DIR/pgrep-calls" ]; then n=$(cat "$DIR/pgrep-calls"); fi
+  n=$((n + 1))
+  echo "$n" > "$DIR/pgrep-calls"
+  if [ "$n" -eq %d ]; then : > "$DIR/vo-up"; fi
+  [ -e "$DIR/vo-up" ]
+}
+`, o.voStartsAfter+1)
+	}
 	if o.locked {
 		lockStubs += `sudo() { echo "sudo $*" >> "$EV"; }
 security() { echo "security $*" >> "$EV"; }
@@ -1040,7 +1159,7 @@ PANE_ID=com.apple.Profiles-Settings.extension
 EV="$DIR/events"
 AUDIO_MUTED="` + o.audioMuted + `"
 : > "$EV"
-` + lockStubs + openStub + `profiles() { echo "MDM enrollment: No"; }
+` + lockStubs + openStub + frontStubs + pgrepStubs + `profiles() { echo "MDM enrollment: No"; }
 qnext() {
   local n=0 f="$DIR/q-$1" c="$DIR/n-$1" line
   if [ -e "$c" ]; then n=$(cat "$c"); fi
@@ -1196,10 +1315,10 @@ func TestVOPhase2ReturnsThreeWhenVoiceOverNeverAnswers(t *testing.T) {
 		t.Fatalf("phase2=%q, want 3 (VoiceOver not ready)\n%s", r.rc, r.out)
 	}
 	// The start, then the one restart after the first fast failure. The fast
-	// failure persists, so the other two attempts fail and no second restart runs.
+	// failure persists, so the other six attempts fail and no second restart runs.
 	sameEvents(t, r.events, []string{"open -a VoiceOver", "open -a VoiceOver"}, r.out)
-	if n := strings.Count(r.out, "VoiceOver did not answer"); n != 3 {
-		t.Errorf("VoiceOver was asked %d times, want 3\n%s", n, r.out)
+	if n := strings.Count(r.out, "VoiceOver did not answer"); n != 7 {
+		t.Errorf("VoiceOver was asked %d times, want 7\n%s", n, r.out)
 	}
 	if n := strings.Count(r.out, voRestartLog); n != 1 {
 		t.Errorf("VoiceOver was restarted %d times, want 1\n%s", n, r.out)
@@ -1256,6 +1375,51 @@ func TestVOPhase2RestartsVoiceOverOnceAfterFastFailure(t *testing.T) {
 	}
 	if !strings.Contains(r.out, "Phase 2 (VoiceOver): backing up the authorization right") {
 		t.Errorf("the flow did not continue after the restart:\n%s", r.out)
+	}
+}
+
+// A first attempt that times out and a second that fails fast: the fast failure is
+// the stale-VoiceOver sign, so VoiceOver is restarted once even though it is not
+// the first attempt.
+func TestVOPhase2RestartsVoiceOverOnAFastFailureAfterATimeout(t *testing.T) {
+	r := runPhase2(t, phase2Opts{
+		ready:   []string{"timeout", "fail", "ok"},
+		vostate: phase2Happy,
+		running: true,
+		initial: authUserPlist,
+	})
+	if r.rc != "0" {
+		t.Fatalf("phase2=%q, want 0 (the restart fixes the third attempt)\n%s", r.rc, r.out)
+	}
+	if n := strings.Count(r.out, voRestartLog); n != 1 {
+		t.Errorf("VoiceOver was restarted %d times, want 1\n%s", n, r.out)
+	}
+	if got, want := voTimeline(t, r.dir), "quit|killall VoiceOver|open -a VoiceOver|quit|killall VoiceOver"; got != want {
+		t.Errorf("VoiceOver calls=%q, want %q\n%s", got, want, r.out)
+	}
+}
+
+// On fresh clones the first AppleScript call can hang for 45 to 70 s while a
+// permission prompt waits. Four timeouts in a row are waited through, the fifth
+// attempt answers, and no timeout restarts VoiceOver.
+func TestVOPhase2WaitsThroughFourTimeoutsBeforeVoiceOverAnswers(t *testing.T) {
+	r := runPhase2(t, phase2Opts{
+		ready:   []string{"timeout", "timeout", "timeout", "timeout", "ok"},
+		vostate: phase2Happy,
+		running: true,
+		initial: authUserPlist,
+	})
+	if r.rc != "0" {
+		t.Fatalf("phase2=%q, want 0 (the fifth attempt answers)\n%s", r.rc, r.out)
+	}
+	if n := strings.Count(r.out, "VoiceOver did not answer"); n != 4 {
+		t.Errorf("VoiceOver did not answer %d times, want 4\n%s", n, r.out)
+	}
+	if strings.Contains(r.out, voRestartLog) {
+		t.Errorf("VoiceOver was restarted after a timeout:\n%s", r.out)
+	}
+	if got, want := voTimeline(t, r.dir), "quit|killall VoiceOver"; got != want {
+		t.Errorf("VoiceOver calls=%q, want cleanup only (%q)\n%s", got, want, r.out)
 	}
 }
 
@@ -1455,10 +1619,10 @@ func TestVOPhase2LeavesAudioAloneWhenItWasMutedOrUnknown(t *testing.T) {
 }
 
 // A sheet that shows late: the first double-click does not bring it up, so the
-// script double-clicks once more and waits another 20 s.
+// script double-clicks once more and waits another 40 s.
 func TestVOPhase2SecondDoubleClickWhenTheSheetIsLate(t *testing.T) {
 	queue := append([]string{}, phase2Happy[:4]...)
-	for i := 0; i < 20; i++ {
+	for i := 0; i < 40; i++ {
 		queue = append(queue, "Dialog\tBusy")
 	}
 	queue = append(queue, phase2Happy[4:]...)
@@ -1480,15 +1644,15 @@ func TestVOPhase2SecondDoubleClickWhenTheSheetIsLate(t *testing.T) {
 		"action", "left", "action",
 	}
 	sameEvents(t, r.events, want, r.out)
-	if n := strings.Count(r.out, "not found after 20 s"); n != 1 {
+	if n := strings.Count(r.out, "not found after 40 s"); n != 1 {
 		t.Errorf("the sheet wait ran %d times, want 1 (no second wait when the first one found it)\n%s", n, r.out)
 	}
 }
 
-// When the sheet never shows, rc 5 comes only after the second 20 s wait.
+// When the sheet never shows, rc 5 comes only after the second 40 s wait.
 func TestVOPhase2ReturnsFiveOnlyAfterTheSecondWait(t *testing.T) {
 	queue := append([]string{}, phase2Happy[:4]...)
-	for i := 0; i < 40; i++ {
+	for i := 0; i < 80; i++ {
 		queue = append(queue, "Dialog\tBusy")
 	}
 	r := runPhase2(t, phase2Opts{
@@ -1500,7 +1664,7 @@ func TestVOPhase2ReturnsFiveOnlyAfterTheSecondWait(t *testing.T) {
 	if r.rc != "5" {
 		t.Fatalf("phase2=%q, want 5 (the sheet never came)\n%s", r.rc, r.out)
 	}
-	if n := strings.Count(r.out, "not found after 20 s"); n != 2 {
+	if n := strings.Count(r.out, "not found after 40 s"); n != 2 {
 		t.Errorf("the sheet wait ran %d times, want 2\n%s", n, r.out)
 	}
 	clicks := 0
@@ -1515,6 +1679,49 @@ func TestVOPhase2ReturnsFiveOnlyAfterTheSecondWait(t *testing.T) {
 	if !strings.Contains(r.out, "the install sheet was not reached") {
 		t.Errorf("the not-reached message is missing:\n%s", r.out)
 	}
+}
+
+// The unsigned-profile warning can show late: 20 busy reads, then the warning. The
+// loop waits up to 40 s, so it still sees the warning and presses Install.
+func TestVOPhase2WaitsUpTo40sForTheUnsignedWarning(t *testing.T) {
+	queue := append([]string{}, phase2Happy[:5]...) // alert, profile row, confirmation sheet
+	for i := 0; i < 20; i++ {
+		queue = append(queue, "Busy\t")
+	}
+	queue = append(queue, phase2Happy[5:]...) // warning, Cancel, Install button
+	r := runPhase2(t, phase2Opts{
+		ready:   []string{"ok"},
+		vostate: queue,
+		running: true,
+		initial: authUserPlist,
+	})
+	if r.rc != "0" {
+		t.Fatalf("phase2=%q, want 0\n%s", r.rc, r.out)
+	}
+	if strings.Contains(r.out, "neither the unsigned-profile warning") {
+		t.Errorf("the warning loop gave up before the late warning showed:\n%s", r.out)
+	}
+	sameEvents(t, r.events, append(phase2Events(r.dir), "left", "action"), r.out)
+}
+
+// When neither the warning nor the install shows, the loop runs out its 40 s, logs
+// the real number, and the enrollment check decides. No Install walk happens.
+func TestVOPhase2LogsTheWarningWaitAfter40s(t *testing.T) {
+	queue := append([]string{}, phase2Happy[:5]...)
+	queue = append(queue, "Busy\t") // the last line repeats for the rest of the loop
+	r := runPhase2(t, phase2Opts{
+		ready:   []string{"ok"},
+		vostate: queue,
+		running: true,
+		initial: authUserPlist,
+	})
+	if r.rc != "0" {
+		t.Fatalf("phase2=%q, want 0 (the enrollment check decides)\n%s", r.rc, r.out)
+	}
+	if !strings.Contains(r.out, "neither the unsigned-profile warning nor the install showed within 40 s; the enrollment check decides") {
+		t.Errorf("the warning wait message does not name 40 s:\n%s", r.out)
+	}
+	sameEvents(t, r.events, phase2Events(r.dir), r.out)
 }
 
 // The else branch is the Phase 2 text that macOS 27.2 and earlier run, so it
@@ -1713,6 +1920,133 @@ func TestEnrollResultErrorMessages(t *testing.T) {
 			}
 			if err.Error() != tc.wantErr {
 				t.Errorf("enrollResultError() = %q, want %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestEnrollRetryable pins which script outcomes get another automatic run.
+// "Guest not ready yet" codes retry, and so does a missed install sheet
+// (NOT_ENROLLED). A run that enrolled, or that may have left the authorization
+// right changed, never retries.
+func TestEnrollRetryable(t *testing.T) {
+	cases := []struct {
+		name   string
+		stdout string
+		want   bool
+	}{
+		{name: "vo not ready retries", stdout: "RESULT=VO_NOT_READY\n", want: true},
+		{name: "screen locked retries", stdout: "RESULT=SCREEN_LOCKED\n", want: true},
+		{name: "not enrolled retries", stdout: "RESULT=NOT_ENROLLED\n", want: true},
+		{name: "enrolled does not retry", stdout: "RESULT=ENROLLED\n", want: false},
+		{name: "oobe timeout does not retry", stdout: "RESULT=OOBE_TIMEOUT\n", want: false},
+		{name: "vo not ready with right not restored does not retry", stdout: "RESULT=VO_NOT_READY\nWARNING=RIGHT_NOT_RESTORED\n", want: false},
+		{name: "not enrolled with right not restored does not retry", stdout: "RESULT=NOT_ENROLLED\nWARNING=RIGHT_NOT_RESTORED\n", want: false},
+		{name: "empty does not retry", stdout: "", want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := enrollRetryable(tc.stdout); got != tc.want {
+				t.Errorf("enrollRetryable(%q) = %v, want %v", tc.stdout, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestEnrollMaxRunsIsThree pins the retry budget: at most three script runs per
+// enrollment, with a positive boot settle before enrollment and after each guest
+// restart. The waits themselves need a live guest, so they have no unit test.
+func TestEnrollMaxRunsIsThree(t *testing.T) {
+	if enrollMaxRuns != 3 {
+		t.Errorf("enrollMaxRuns = %d, want 3", enrollMaxRuns)
+	}
+	if enrollBootSettle <= 0 {
+		t.Errorf("enrollBootSettle = %v, want > 0", enrollBootSettle)
+	}
+}
+
+// TestSettleRemaining pins how much of the boot settle is still left. A zero or
+// future start time counts as unknown and waits nothing. The result is never
+// negative and never more than settle.
+func TestSettleRemaining(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	const settle = 90 * time.Second
+	cases := []struct {
+		name      string
+		startedAt time.Time
+		settle    time.Duration
+		want      time.Duration
+	}{
+		{"zero start time is unknown", time.Time{}, settle, 0},
+		{"started 10 s ago leaves 80 s", now.Add(-10 * time.Second), settle, 80 * time.Second},
+		{"just started leaves the full settle", now, settle, settle},
+		{"started 120 s ago leaves nothing", now.Add(-120 * time.Second), settle, 0},
+		{"started exactly settle ago leaves nothing", now.Add(-settle), settle, 0},
+		{"start in the future is treated as unknown", now.Add(5 * time.Second), settle, 0},
+		{"settle 0 waits nothing", now, 0, 0},
+		{"negative settle waits nothing", now, -time.Second, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := settleRemaining(tc.startedAt, now, tc.settle)
+			if got != tc.want {
+				t.Errorf("settleRemaining(%v, now, %v) = %v, want %v", tc.startedAt, tc.settle, got, tc.want)
+			}
+			if got < 0 || (tc.settle > 0 && got > tc.settle) {
+				t.Errorf("settleRemaining = %v is outside [0, %v]", got, tc.settle)
+			}
+		})
+	}
+}
+
+// TestRestartedSince pins when a retry counts as a real restart: the VM's
+// StartedAt must be newer than the one read before the stop. A zero StartedAt
+// means the VM is not running, so it never counts.
+func TestRestartedSince(t *testing.T) {
+	prev := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name string
+		prev time.Time
+		cur  time.Time
+		want bool
+	}{
+		{"zero and zero is not a restart", time.Time{}, time.Time{}, false},
+		{"no earlier start and a start now is a restart", time.Time{}, prev, true},
+		{"a later start is a restart", prev, prev.Add(time.Minute), true},
+		{"the same start is not a restart", prev, prev, false},
+		{"an earlier start is not a restart", prev, prev.Add(-time.Minute), false},
+		{"a zero start after an earlier one is not a restart", prev, time.Time{}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := restartedSince(tc.prev, tc.cur); got != tc.want {
+				t.Errorf("restartedSince(%v, %v) = %v, want %v", tc.prev, tc.cur, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestEnrollRestartError pins the message autoEnroll returns when a retry could
+// not restart the VM. It replaces the previous run's result, so the reason must
+// show.
+func TestEnrollRestartError(t *testing.T) {
+	cases := []struct {
+		reason string
+		want   string
+	}{
+		{"the VM was busy", "enrollment did not complete, and the VM could not be restarted for another try: the VM was busy"},
+		{"the VM did not start again", "enrollment did not complete, and the VM could not be restarted for another try: the VM did not start again"},
+		{"the guest did not answer after the restart", "enrollment did not complete, and the VM could not be restarted for another try: the guest did not answer after the restart"},
+		{"the task was cancelled", "enrollment did not complete, and the VM could not be restarted for another try: the task was cancelled"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.reason, func(t *testing.T) {
+			err := enrollRestartError(tc.reason)
+			if err == nil {
+				t.Fatal("enrollRestartError returned nil, want an error")
+			}
+			if err.Error() != tc.want {
+				t.Errorf("enrollRestartError(%q) = %q, want %q", tc.reason, err.Error(), tc.want)
 			}
 		})
 	}
@@ -1975,6 +2309,199 @@ func TestVOPhase2AlertOKUnreachableIsNotPressedAndFlowContinues(t *testing.T) {
 		want = append(want, "right")
 	}
 	want = append(want, "right", "action", "click twice relaxed", "action", "left", "action")
+	sameEvents(t, r.events, want, r.out)
+}
+
+// accessPromptEvents is the event list of a run whose access prompt is answered
+// once: one move right to Allow, the press, then the usual profile row.
+func accessPromptEvents(dir string) []string {
+	return []string{
+		"open x-apple.systempreferences:com.apple.Profiles-Settings.extension",
+		"open -a System Settings",
+		"open " + filepath.Join(dir, "home", "Desktop", "mdm_enroll.mobileconfig"),
+		"right", "action", // Don't Allow to Allow, then the press on Allow
+		"right", "action", "click twice relaxed", "action", "left", "action",
+	}
+}
+
+// The access prompt shows during the 12 s alert wait. The read on the message
+// starts the walk: one move past Don't Allow, one press on Allow. The read after
+// the press is the wait's look 2, and the wait's other 10 looks follow it. The
+// row is then reached as before.
+func TestVOPhase2AccessPromptDuringAlertWaitIsAllowedOnce(t *testing.T) {
+	queue := []string{
+		"Help button\t",
+		"Msg\twants access to control VoiceOver",
+		"Don't Allow button\t",
+		"Allow default button\t",
+	}
+	queue = append(queue, phase2Fillers("Wait", 11)...) // the re-read, then the other 10 looks
+	queue = append(queue, phase2Happy[2:]...)
+	r := runPhase2(t, phase2Opts{
+		ready:   []string{"ok"},
+		vostate: queue,
+		running: true,
+		initial: authUserPlist,
+	})
+	if r.rc != "0" {
+		t.Fatalf("phase2=%q, want 0 (the prompt is allowed and the row is reached)\n%s", r.rc, r.out)
+	}
+	if !strings.Contains(r.out, "asks to let tart-guest-agent control VoiceOver") {
+		t.Errorf("the access prompt is not logged:\n%s", r.out)
+	}
+	sameEvents(t, r.events, accessPromptEvents(r.dir), r.out)
+}
+
+// The access prompt shows after the 12 s alert wait, while the walk to the profile
+// row runs. The walk allows it once and then reaches the row. The read after the
+// press is the row's "Row A" read, which the walk moves past, so the row is
+// reached at step 2: the prompt read is not a step of its own.
+func TestVOPhase2AccessPromptDuringRowWalkIsAllowedOnce(t *testing.T) {
+	queue := phase2Fillers("Wait", 12)
+	queue = append(queue,
+		"Msg\twants access to control VoiceOver",
+		"Don't Allow button\t",
+		"Allow default button\t",
+	)
+	queue = append(queue, phase2Happy[2:]...)
+	r := runPhase2(t, phase2Opts{
+		ready:   []string{"ok"},
+		vostate: queue,
+		running: true,
+		initial: authUserPlist,
+	})
+	if r.rc != "0" {
+		t.Fatalf("phase2=%q, want 0 (the prompt is allowed and the row is reached)\n%s", r.rc, r.out)
+	}
+	if !strings.Contains(r.out, "asks to let tart-guest-agent control VoiceOver") {
+		t.Errorf("the access prompt is not logged:\n%s", r.out)
+	}
+	if !strings.Contains(r.out, `VoiceOver: reached "Profile not installed" at step 2`) {
+		t.Errorf("the row is not reached at step 2; the prompt read must not count as a walk step:\n%s", r.out)
+	}
+	sameEvents(t, r.events, accessPromptEvents(r.dir), r.out)
+}
+
+// Allow is not reached in 8 steps: nothing is pressed for the prompt, the walk
+// logs that, and the flow goes on to the profile row.
+func TestVOPhase2AccessPromptAllowUnreachableIsNotPressed(t *testing.T) {
+	queue := phase2Fillers("Wait", 12)
+	queue = append(queue, "Msg\twants access to control VoiceOver")
+	queue = append(queue, phase2Fillers("Other", 8)...)
+	queue = append(queue, phase2Happy[2:]...)
+	r := runPhase2(t, phase2Opts{
+		ready:   []string{"ok"},
+		vostate: queue,
+		running: true,
+		initial: authUserPlist,
+	})
+	if r.rc != "0" {
+		t.Fatalf("phase2=%q, want 0 (the flow goes on to the row)\n%s", r.rc, r.out)
+	}
+	if !strings.Contains(r.out, `"Allow default button" not reached in 8 steps`) {
+		t.Errorf("the unreachable Allow button is not logged:\n%s", r.out)
+	}
+	// The read after the failed walk is the re-read, and it is the walk's step 1.
+	if !strings.Contains(r.out, `VoiceOver: reached "Profile not installed" at step 2`) {
+		t.Errorf("the row is not reached at step 2; the re-read after the failed walk must be step 1:\n%s", r.out)
+	}
+	want := []string{
+		"open x-apple.systempreferences:com.apple.Profiles-Settings.extension",
+		"open -a System Settings",
+		"open " + filepath.Join(r.dir, "home", "Desktop", "mdm_enroll.mobileconfig"),
+	}
+	for i := 0; i < 8; i++ {
+		want = append(want, "right") // the walk moves past each of the 8 reads
+	}
+	want = append(want, "right", "action", "click twice relaxed", "action", "left", "action")
+	sameEvents(t, r.events, want, r.out)
+}
+
+// While the prompt is being walked, the last phrase can still hold the prompt's
+// text. That read must not start a second prompt walk (which would return at once
+// and burn a step without moving). The walk goes on as usual: one move past Don't
+// Allow, one press on Allow.
+func TestVOPhase2AccessPromptStillInPhraseWhileWalkingStillReachesAllow(t *testing.T) {
+	queue := phase2Fillers("Wait", 12)
+	queue = append(queue,
+		"Msg\twants access to control VoiceOver",
+		"Don't Allow button\tVoiceOver wants access to control VoiceOver",
+		"Allow default button\t",
+	)
+	queue = append(queue, phase2Happy[2:]...)
+	r := runPhase2(t, phase2Opts{
+		ready:   []string{"ok"},
+		vostate: queue,
+		running: true,
+		initial: authUserPlist,
+	})
+	if r.rc != "0" {
+		t.Fatalf("phase2=%q, want 0 (the prompt is allowed and the row is reached)\n%s", r.rc, r.out)
+	}
+	if !strings.Contains(r.out, `VoiceOver: reached "Profile not installed" at step 2`) {
+		t.Errorf("the row is not reached at step 2; the prompt read must not count as a walk step:\n%s", r.out)
+	}
+	sameEvents(t, r.events, accessPromptEvents(r.dir), r.out)
+}
+
+// The access prompt shows on a read of the 40 s unsigned-profile warning loop. The
+// read starts the walk to Allow, and its re-read is the warning text, so the loop
+// sees the warning and the Install button is still pressed.
+func TestVOPhase2AccessPromptDuringWarningLoopIsAllowed(t *testing.T) {
+	queue := append([]string{}, phase2Happy[:5]...) // alert, profile row, confirmation sheet
+	queue = append(queue,
+		"Msg\twants access to control VoiceOver",
+		"Don't Allow button\t",
+		"Allow default button\t",
+	)
+	queue = append(queue, phase2Happy[5:]...) // warning, Cancel, Install button
+	r := runPhase2(t, phase2Opts{
+		ready:   []string{"ok"},
+		vostate: queue,
+		running: true,
+		initial: authUserPlist,
+	})
+	if r.rc != "0" {
+		t.Fatalf("phase2=%q, want 0 (the prompt is allowed and the Install button is pressed)\n%s", r.rc, r.out)
+	}
+	if !strings.Contains(r.out, "VoiceOver: Allow pressed") {
+		t.Errorf("the Allow press is not logged:\n%s", r.out)
+	}
+	want := append(phase2Events(r.dir),
+		"right", "action", // the prompt walk: past Don't Allow, then Allow
+		"left", "action", // the Install walk moves from Cancel to Install, then the press
+	)
+	sameEvents(t, r.events, want, r.out)
+}
+
+// The access prompt shows on a vo_text read of the Install button walk. That read
+// starts the walk to Allow, and its re-read is the Install button, so the walk
+// presses the button and never treats the prompt text as a cursor position.
+func TestVOPhase2AccessPromptDuringInstallButtonWalkIsAllowed(t *testing.T) {
+	queue := append([]string{}, phase2Happy[:7]...) // through the Cancel read that the walk moves past
+	queue = append(queue,
+		"Msg\twants access to control VoiceOver",
+		"Don't Allow button\t",
+		"Allow default button\t",
+	)
+	queue = append(queue, phase2Happy[7:]...) // the Install button
+	r := runPhase2(t, phase2Opts{
+		ready:   []string{"ok"},
+		vostate: queue,
+		running: true,
+		initial: authUserPlist,
+	})
+	if r.rc != "0" {
+		t.Fatalf("phase2=%q, want 0 (the walk goes on and the Install button is pressed)\n%s", r.rc, r.out)
+	}
+	if strings.Count(r.out, "VoiceOver: Allow pressed") != 1 {
+		t.Errorf("want exactly one Allow press logged:\n%s", r.out)
+	}
+	want := append(phase2Events(r.dir),
+		"left",            // the Install walk's first read is Cancel: one move left
+		"right", "action", // the prompt read: past Don't Allow, then Allow
+		"action", // the press on Install
+	)
 	sameEvents(t, r.events, want, r.out)
 }
 
@@ -2418,6 +2945,179 @@ func TestEnrollResultRestoreWarning(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A session that is still locked when the flow starts can unlock during the
+// wait. Then the flow goes on as usual: no locked-screen notice and no return 8.
+// ioreg is checked once at the start and again every 2 s, so a session locked for
+// 3 checks is seen unlocked on the 4th read, after about 6 s.
+func TestVOPhase2WaitsForTheSessionToUnlock(t *testing.T) {
+	r := runPhase2(t, phase2Opts{
+		ready:        []string{"ok"},
+		vostate:      phase2Happy,
+		running:      false,
+		initial:      authUserPlist,
+		lockedChecks: 3,
+	})
+	if r.rc != "0" {
+		t.Fatalf("phase2=%q, want 0 (the session unlocked during the wait)\n%s", r.rc, r.out)
+	}
+	if n := strings.Count(r.out, "The VM's screen is locked; waiting up to 90 s for the session"); n != 1 {
+		t.Errorf("the wait line appears %d times, want 1\n%s", n, r.out)
+	}
+	if !strings.Contains(r.out, "The VM's screen unlocked after about 6 s") {
+		t.Errorf("the unlocked line is missing or has the wrong time\n%s", r.out)
+	}
+	if strings.Contains(r.out, "screen is locked, so enrollment cannot drive it") {
+		t.Errorf("the locked-screen failure was logged although the session unlocked:\n%s", r.out)
+	}
+	if raw, err := os.ReadFile(filepath.Join(r.dir, "ioreg-calls")); err != nil || strings.TrimSpace(string(raw)) != "4" {
+		t.Errorf("ioreg was read %q times (err %v), want 4 (the start check and 3 re-checks)\n%s", raw, err, r.out)
+	}
+	want := append([]string{"open -a VoiceOver"}, phase2Events(r.dir)...)
+	want = append(want, "left", "action")
+	sameEvents(t, r.events, want, r.out)
+	if r.state != authUserPlist {
+		t.Errorf("right after the trap is not the original:\n%q", r.state)
+	}
+}
+
+// The login session can still be loading when the flow starts: lsappinfo names no
+// front app until it is up. The flow waits for it (logging the wait once), then
+// goes on as the happy path does.
+func TestVOPhase2WaitsForTheLoginSession(t *testing.T) {
+	r := runPhase2(t, phase2Opts{
+		ready:        []string{"ok"},
+		vostate:      phase2Happy,
+		running:      true,
+		initial:      authUserPlist,
+		sessionEmpty: 3,
+	})
+	if r.rc != "0" {
+		t.Fatalf("phase2=%q, want 0\n%s", r.rc, r.out)
+	}
+	if n := strings.Count(r.out, "The login session is not up yet; waiting up to 120 s"); n != 1 {
+		t.Errorf("the wait line appears %d times, want 1\n%s", n, r.out)
+	}
+	if n := strings.Count(r.out, "The login session is up after about"); n != 1 {
+		t.Errorf("the up line appears %d times, want 1\n%s", n, r.out)
+	}
+	if !strings.Contains(r.out, "The login session is up after about 6 s") {
+		t.Errorf("the up line is missing or has the wrong time\n%s", r.out)
+	}
+	if strings.Contains(r.out, "did not come up") {
+		t.Errorf("the session gave up although it came up:\n%s", r.out)
+	}
+	if raw, err := os.ReadFile(filepath.Join(r.dir, "lsappinfo-calls")); err != nil || strings.TrimSpace(string(raw)) != "4" {
+		t.Errorf("frontproc_vo was read %q times (err %v), want 4 (the start check and 3 re-checks)\n%s", raw, err, r.out)
+	}
+	want := append(phase2Events(r.dir), "left", "action")
+	sameEvents(t, r.events, want, r.out)
+	if r.state != authUserPlist {
+		t.Errorf("right after the trap is not the original:\n%q", r.state)
+	}
+}
+
+// A session that never shows a front app must not fail the flow. It logs that it
+// is continuing after 120 s and finishes as the happy path does.
+func TestVOPhase2ContinuesWhenTheSessionNeverComesUp(t *testing.T) {
+	r := runPhase2(t, phase2Opts{
+		ready:        []string{"ok"},
+		vostate:      phase2Happy,
+		running:      true,
+		initial:      authUserPlist,
+		sessionEmpty: 1000,
+	})
+	if r.rc != "0" {
+		t.Fatalf("phase2=%q, want 0 (the flow goes on without a session)\n%s", r.rc, r.out)
+	}
+	if n := strings.Count(r.out, "The login session is not up yet; waiting up to 120 s"); n != 1 {
+		t.Errorf("the wait line appears %d times, want 1\n%s", n, r.out)
+	}
+	if n := strings.Count(r.out, "The login session did not come up in 120 s; continuing"); n != 1 {
+		t.Errorf("the continuing line appears %d times, want 1\n%s", n, r.out)
+	}
+	if strings.Contains(r.out, "is up after") {
+		t.Errorf("the up line was logged although no session came up:\n%s", r.out)
+	}
+	if raw, err := os.ReadFile(filepath.Join(r.dir, "lsappinfo-calls")); err != nil || strings.TrimSpace(string(raw)) != "61" {
+		t.Errorf("frontproc_vo was read %q times (err %v), want 61 (the start check and 60 re-checks)\n%s", raw, err, r.out)
+	}
+	want := append(phase2Events(r.dir), "left", "action")
+	sameEvents(t, r.events, want, r.out)
+	if r.state != authUserPlist {
+		t.Errorf("right after the trap is not the original:\n%q", r.state)
+	}
+}
+
+// At login VoiceOver can start by itself a few seconds after the desktop appears.
+// The flow waits for it first and starts it only if it still has not come up.
+func TestVOPhase2WaitsForVoiceOverToStartAtLogin(t *testing.T) {
+	r := runPhase2(t, phase2Opts{
+		ready:         []string{"ok"},
+		vostate:       phase2Happy,
+		running:       false,
+		initial:       authUserPlist,
+		voStartsAfter: 2,
+	})
+	if r.rc != "0" {
+		t.Fatalf("phase2=%q, want 0\n%s", r.rc, r.out)
+	}
+	if n := strings.Count(r.out, "VoiceOver is not running; waiting up to 20 s for it to start at login"); n != 1 {
+		t.Errorf("the autostart wait line appears %d times, want 1\n%s", n, r.out)
+	}
+	if !strings.Contains(r.out, "VoiceOver started by itself") {
+		t.Errorf("the started-by-itself line is missing:\n%s", r.out)
+	}
+	if strings.Contains(r.out, "VoiceOver is not running; starting it") {
+		t.Errorf("VoiceOver was started by the flow although it started by itself:\n%s", r.out)
+	}
+	if strings.Contains(r.out, "restarting VoiceOver") {
+		t.Errorf("VoiceOver was restarted:\n%s", r.out)
+	}
+	for _, c := range voCalls(t, r.dir) {
+		if strings.Contains(c, "open -a VoiceOver") {
+			t.Errorf("the flow called open -a VoiceOver: %q\n%s", c, r.out)
+		}
+	}
+	want := append(phase2Events(r.dir), "left", "action")
+	sameEvents(t, r.events, want, r.out)
+}
+
+// The login helper (com.tartoven.voiceover-off) closes VoiceOver at login on
+// purpose, so waiting for VoiceOver to start by itself only delays the start. With
+// its plist installed the flow skips the wait and starts VoiceOver at once.
+func TestVOPhase2SkipsTheAutostartWaitWhenTheLoginHelperIsInstalled(t *testing.T) {
+	r := runPhase2(t, phase2Opts{
+		ready:       []string{"ok"},
+		vostate:     phase2Happy,
+		running:     false,
+		initial:     authUserPlist,
+		loginHelper: true,
+	})
+	if r.rc != "0" {
+		t.Fatalf("phase2=%q, want 0\n%s", r.rc, r.out)
+	}
+	if strings.Contains(r.out, "waiting up to 20 s") {
+		t.Errorf("the flow waited for VoiceOver to start at login although the login helper is installed:\n%s", r.out)
+	}
+	if n := strings.Count(r.out, "VoiceOver is closed at login on this VM; starting it"); n != 1 {
+		t.Errorf("the closed-at-login line appears %d times, want 1\n%s", n, r.out)
+	}
+	if n := strings.Count(r.out, "VoiceOver is not running; starting it"); n != 0 {
+		t.Errorf("the generic start line appears %d times, want 0\n%s", n, r.out)
+	}
+	starts := 0
+	for _, c := range voCalls(t, r.dir) {
+		if strings.Contains(c, "open -a VoiceOver") {
+			starts++
+		}
+	}
+	if starts != 1 {
+		t.Errorf("open -a VoiceOver was called %d times, want 1\n%s", starts, r.out)
+	}
+	want := append([]string{"open -a VoiceOver"}, append(phase2Events(r.dir), "left", "action")...)
+	sameEvents(t, r.events, want, r.out)
 }
 
 // A locked session cannot be driven by VoiceOver, so phase2_voiceover checks

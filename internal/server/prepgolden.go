@@ -558,6 +558,21 @@ func (m *Manager) runPrepGoldenImageTask(name string) {
 		switch {
 		case strings.Contains(res.Stdout, "RESULT=READY"):
 			err = nil
+			m.mu.Lock()
+			if v := m.vms[name]; v != nil {
+				v.MDMReady = true
+			}
+			m.save()
+			m.mu.Unlock()
+			// A failure here does not fail the prep: the grants are primed
+			// either way, and the VM can be prepared again later.
+			out, verr := m.setVoiceOverAtLogin(t.ctx, name)
+			m.appendTaskOutput(t, ensureNewline(out))
+			if verr != nil {
+				m.appendTaskOutput(t, "Could not turn off VoiceOver at login: "+verr.Error()+"\n")
+			} else {
+				m.appendTaskOutput(t, voiceOverLoginOffMessage+"; Auto Enroll starts it when needed\n")
+			}
 		case res.Error != "":
 			err = fmt.Errorf("prep script failed: %s", res.Error)
 		default:

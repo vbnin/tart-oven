@@ -12,6 +12,22 @@ A few terms appear throughout:
 - **MDM / Jamf Pro** — the system that manages enrolled Macs. Tart Oven can prepare
   a VM for enrollment and report whether a guest is enrolled.
 
+## 2.4.2 (2026-12-02)
+
+### Added
+
+- **VoiceOver is closed at login on base VMs and their clones.** When **Enable Auto-Enrollment Capabilities on Base VM** finishes, it installs a small login helper (`/Library/LaunchAgents/com.tartoven.voiceover-off.plist`) that closes VoiceOver a few seconds after each login. Auto Enroll starts VoiceOver itself when it needs it. To add the helper to a base VM prepared earlier, run the helper script on it again.
+- **A countdown popup while Auto Enroll waits.** Tart Oven lets a new VM settle for 90 seconds after it starts before it enrolls. During that wait the VM shows "Enrollment process starting in N seconds, please wait...", and the popup goes away when enrollment begins.
+- **MDM Ready tag.** The VM where **Enable Auto-Enrollment Capabilities on Base VM** finished shows an **MDM Ready** tag in the dashboard. It needs Display Jamf-related features turned on.
+- **Auto Enroll tag.** A VM whose auto-enroll flag is on (set when you create it, or in Edit VM) shows an **Auto Enroll** tag until the flag is turned off or the VM has booted and enrolled. It needs Display Jamf-related features turned on.
+
+### Fixed
+
+- **Auto Enroll no longer stops at the "tart-guest-agent wants access to control VoiceOver" prompt on macOS 27.3.** When a VM asks for that permission at any point during enrollment, the script now presses Allow and carries on. Before, it stayed stuck on the prompt and ended with "enrollment did not complete".
+- **Auto Enroll waits for slow VMs instead of giving up.** A fresh clone can take a minute or more before VoiceOver answers, and macOS dialogs can stall it for a while. Tart Oven now lets a VM run for 90 seconds after it starts before it begins enrolling (the Activity log says so). The script also waits up to about 2.5 minutes for VoiceOver, up to 90 seconds for the VM's login session and for a lock to clear, and 40 seconds for the install sheet and the unsigned-profile warning. It restarts VoiceOver once if it stops answering.
+- **Auto Enroll tries again by itself.** If a run ends without enrolling, Tart Oven restarts the VM and runs the script again, up to three runs in total. The Activity log says when it does.
+- **The Activity log now shows the script's messages in the order they happened.** Lines such as "pressing Allow" used to appear at the end.
+
 ## 2.4.1 (2026-11-30)
 
 ### Added

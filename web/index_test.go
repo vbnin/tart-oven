@@ -106,6 +106,21 @@ func TestDashboardContainsPrepGoldenImageControls(t *testing.T) {
 	}
 }
 
+// The dashboard has no VoiceOver-at-login buttons. The login helper is written by
+// the accessibility script and by Auto Enroll, not by a dashboard control.
+func TestDashboardHasNoVoiceOverLoginButtons(t *testing.T) {
+	b, err := Content.ReadFile("index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(b)
+	for _, gone := range []string{"voLoginOffBtn", "voLoginOnBtn", "voiceover-login", "prepVoiceOverLogin"} {
+		if strings.Contains(html, gone) {
+			t.Errorf("dashboard still contains %q", gone)
+		}
+	}
+}
+
 func TestDashboardRestoresGlobalSSHControlsAndSafeGuideBinding(t *testing.T) {
 	b, err := Content.ReadFile("index.html")
 	if err != nil {
