@@ -312,6 +312,7 @@ type VM struct {
 	MDMEnrolled  bool      `json:"mdmEnrolled,omitempty"`  // guest reports an active MDM enrollment
 	MDMServer    string    `json:"mdmServer,omitempty"`    // raw MDM check-in URL from the guest
 	MDMCheckedAt time.Time `json:"mdmCheckedAt,omitempty"` // zero means never probed, which renders as unknown
+	MDMReady     bool      `json:"mdmReady,omitempty"`     // the Enable Auto-Enrollment Capabilities script finished on this VM
 
 	InternetOK        bool      `json:"internetOk,omitempty"`        // guest reached Apple's captive-portal check on the last probe
 	InternetDetail    string    `json:"internetDetail,omitempty"`    // why the last probe failed, for the tooltip

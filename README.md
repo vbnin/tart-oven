@@ -4,7 +4,7 @@ Tart Oven is a local web console for managing [Tart](https://github.com/openai/t
 
 Tart Oven runs on macOS and manages macOS virtual machines.
 
-Current release: **2.4.1** · [Changelog](CHANGELOG.md)
+Current release: **2.4.2** · [Changelog](CHANGELOG.md)
 
 <p align="center">
   <img src="assets/screenshots/Tart%20Oven%20Screenshot%201.png" alt="Tart Oven screenshot 1" width="900">
@@ -28,13 +28,13 @@ Tart Oven limits the host to two running VMs at a time. Apple's macOS license al
 
 ### 1. Install Tart Oven
 
-Download `TartOven-2.4.1.pkg` from the [release page](https://github.com/vbnin/tart-oven/releases).
+Download `TartOven-2.4.2.pkg` from the [release page](https://github.com/vbnin/tart-oven/releases).
 
 Open the package in Finder or install it from Terminal:
 
 ```sh
 cd "$HOME/Downloads"
-sudo installer -pkg "./TartOven-2.4.1.pkg" -target /
+sudo installer -pkg "./TartOven-2.4.2.pkg" -target /
 ```
 
 The package installs:
@@ -386,6 +386,8 @@ macOS 27.3 replaces the Accessibility permission this script used, and System Se
 1. In VoiceOver Utility, tick **Allow VoiceOver to be controlled with AppleScript** and enter the admin password.
 2. Wait for **Welcome to VoiceOver**. It can take up to 30 seconds to appear. Tick **Do not show this message again**, click **Use VoiceOver**, then click **Done** in the popup. If the welcome window never shows, it was dismissed on an earlier run; just click **Done**.
 3. Click **Allow** when the VM asks to let the process control VoiceOver. The popup for this step appears once the prompt is due.
+
+When the helper script finishes, it also installs a small login helper (`/Library/LaunchAgents/com.tartoven.voiceover-off.plist`) that closes VoiceOver a few seconds after each login on the base VM and on the VMs cloned from it. Auto Enroll starts VoiceOver itself when it needs it. To add the helper to a base VM prepared earlier, run the helper script on it again. The dashboard shows an **MDM Ready** tag on the VM where the script finished, and an **Auto Enroll** tag while the flag is on. Both tags need **Display Jamf-related features** turned on.
 
 ### Enrolling automatically
 

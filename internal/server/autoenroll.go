@@ -323,7 +323,15 @@ func (m *Manager) copyProfileViaAgent(ctx context.Context, name string, profile 
 // did not answer on macOS 27.3 and later) reports the failure mode.
 const autoEnrollScript = `#!/bin/bash
 set -u
+# Send stderr into stdout, so lines written with >&2 (vo_allow_prompt) keep their
+# order in the task log. Command substitutions capture stdout only, so $(vo_state)
+# still gets just the state text.
+exec 2>&1
 IFS= read -r VMPASS
+# The boot settle countdown popup (settle_notice.go) is replaced by the
+# "Enrollment in progress" notice below. The pattern is anchored so it matches
+# only the popup's osascript, not this shell, whose argv holds this script.
+/usr/bin/pkill -f '^/usr/bin/osascript -l JavaScript /tmp/ae/settle-notice.js' >/dev/null 2>&1 || true
 LOG=/tmp/auto_enroll.log
 echo "=== auto-enroll run $(date) ===" > "$LOG"
 
@@ -894,8 +902,19 @@ with_timeout() {
   return "$rc"
 }
 
-# vo_state prints "<text under cursor>TAB<last phrase>" (15 s limit).
-vo_state() { with_timeout 15 osascript /tmp/ae/vostate.scpt 2>/dev/null; }
+# vo_state prints "<text under cursor>TAB<last phrase>" (15 s limit). If the read
+# shows the "wants access to control" prompt, it answers it first (log lines go to
+# stderr, so callers capturing $(vo_state) never see them) and reads again.
+vo_state() {
+  local s rc
+  s=$(with_timeout 15 osascript /tmp/ae/vostate.scpt 2>/dev/null); rc=$?
+  if [ "${VO_PROMPT_BUSY:-0}" != 1 ] && [[ $s == *"wants access to control"* ]]; then
+    vo_allow_prompt >&2
+    s=$(with_timeout 15 osascript /tmp/ae/vostate.scpt 2>/dev/null); rc=$?
+  fi
+  printf '%s\n' "$s"
+  return $rc
+}
 vo_text() {
   local s
   s=$(vo_state)
@@ -971,6 +990,24 @@ vo_goto_text() {
   log "VoiceOver: \"$pat\" not reached in $max steps"
   return 1
 }
+
+# vo_allow_prompt: answers the "wants access to control VoiceOver" prompt by
+# walking to "Allow default button" and pressing it. "Don't Allow" never matches.
+# VO_PROMPT_BUSY keeps a prompt seen during its own walk from starting another.
+vo_allow_prompt() {
+  if [ "${VO_PROMPT_BUSY:-0}" = 1 ]; then return 0; fi
+  VO_PROMPT_BUSY=1
+  log "VoiceOver: macOS asks to let tart-guest-agent control VoiceOver; pressing Allow"
+  if vo_goto_text "Allow default button" 8; then
+    vo_press
+    sleep 2
+    log "VoiceOver: Allow pressed"
+  else
+    log "VoiceOver: the Allow button was not reached; not pressing"
+  fi
+  VO_PROMPT_BUSY=0
+}
+
 # Authorization right. On 27.3 the final install asks for the admin password in
 # a system dialog that the guest cannot type into. While the install runs, the
 # right behind that prompt is set to "allow", then put back exactly as it was.
@@ -1212,13 +1249,54 @@ right_restore() {
 # is locked. On success it leaves the right relaxed: Phase 3 or the EXIT trap puts
 # it back.
 phase2_voiceover() {
-  local attempt ready=0 i m found=0 state_seen="" s t started rc
+  local attempt max ready=0 i m found=0 state_seen="" s t started rc
+  # How long the install sheet and the unsigned-profile warning are waited for, in
+  # seconds. A stalled VoiceOver call can take 45 to 70 s while a macOS dialog is up.
+  local sheet_secs=${VO_SHEET_WAIT_SECS:-40} warn_secs=${VO_WARN_WAIT_SECS:-40}
+  # vo_restarted is 1 once VoiceOver has been restarted after a fast failure. A run
+  # restarts it at most once.
+  local vo_restarted=0
+  # On a slow boot the guest agent answers before the login session is up, and no
+  # front app is named until it is. Wait for one first (up to 120 s, checks 2 s
+  # apart). If it never comes up, carry on: the checks below report any real fault.
+  if [ -z "$(frontproc_vo)" ]; then
+    log "The login session is not up yet; waiting up to 120 s"
+    local sess_n sess_max=${VO_SESSION_WAIT_CHECKS:-60} sess_up=0
+    for ((sess_n = 1; sess_n <= sess_max; sess_n++)); do
+      sleep 2
+      if [ -n "$(frontproc_vo)" ]; then
+        sess_up=$sess_n
+        break
+      fi
+    done
+    if [ "$sess_up" -gt 0 ]; then
+      log "The login session is up after about $((sess_up * 2)) s"
+    else
+      log "The login session did not come up in 120 s; continuing"
+    fi
+  fi
   # A locked screen cannot be driven: every VoiceOver call fails, and the readiness
   # check below would blame VoiceOver. Check first, before anything is touched.
+  # On a slow boot the guest agent answers before the login session is up, and the
+  # lock flag can stay set for a while, so wait up to 90 s (45 checks, 2 s apart)
+  # before giving up.
   if ioreg -n Root -d1 -l 2>/dev/null | grep -q '"CGSSessionScreenIsLocked"=Yes'; then
-    log "The VM's screen is locked, so enrollment cannot drive it."
-    notice "Enrollment failed" "The VM's screen is locked. See /tmp/auto_enroll.log on the guest." 15
-    return 8
+    log "The VM's screen is locked; waiting up to 90 s for the session"
+    local lock_n lock_max=${VO_LOCK_WAIT_CHECKS:-45} lock_unlocked=0
+    for ((lock_n = 1; lock_n <= lock_max; lock_n++)); do
+      sleep 2
+      if ! ioreg -n Root -d1 -l 2>/dev/null | grep -q '"CGSSessionScreenIsLocked"=Yes'; then
+        lock_unlocked=$lock_n
+        break
+      fi
+    done
+    if [ "$lock_unlocked" -gt 0 ]; then
+      log "The VM's screen unlocked after about $((lock_unlocked * 2)) s"
+    else
+      log "The VM's screen is locked, so enrollment cannot drive it."
+      notice "Enrollment failed" "The VM's screen is locked. See /tmp/auto_enroll.log on the guest." 15
+      return 8
+    fi
   fi
   VO_USED=1
   # Mute the sound before VoiceOver starts. Only a sound that was on is muted, so
@@ -1228,15 +1306,43 @@ phase2_voiceover() {
     osascript -e 'set volume output muted true' >/dev/null 2>&1
     log "sound muted for the VoiceOver run"
   fi
-  if ! pgrep -x VoiceOver >/dev/null 2>&1; then
-    VO_STARTED_BY_US=1
-    log "VoiceOver is not running; starting it"
-    open -a VoiceOver
-    sleep 5
-  else
+  if pgrep -x VoiceOver >/dev/null 2>&1; then
     log "VoiceOver was already running"
+  else
+    VO_OFF_AGENT=${VO_OFF_AGENT:-/Library/LaunchAgents/com.tartoven.voiceover-off.plist}
+    if [ -e "$VO_OFF_AGENT" ]; then
+      # The login helper closes VoiceOver at login on purpose, so waiting for it to
+      # start by itself would only delay the start. Start it now.
+      VO_STARTED_BY_US=1
+      log "VoiceOver is closed at login on this VM; starting it"
+      open -a VoiceOver
+      sleep 5
+    else
+      # VoiceOver starts at login, so it may come up by itself a moment after the
+      # desktop. Wait for that first; start it only if it still is not running.
+      log "VoiceOver is not running; waiting up to 20 s for it to start at login"
+      local vo_n vo_max=${VO_AUTOSTART_WAIT_CHECKS:-10} vo_up=0
+      for ((vo_n = 1; vo_n <= vo_max; vo_n++)); do
+        sleep 2
+        if pgrep -x VoiceOver >/dev/null 2>&1; then
+          vo_up=1
+          break
+        fi
+      done
+      if [ "$vo_up" = 1 ]; then
+        log "VoiceOver started by itself"
+      else
+        VO_STARTED_BY_US=1
+        log "VoiceOver is not running; starting it"
+        open -a VoiceOver
+        sleep 5
+      fi
+    fi
   fi
-  for attempt in 1 2 3; do
+  # On fresh clones the first call can hang 45 to 70 s while a permission prompt waits,
+  # so the check is patient: VO_READY_ATTEMPTS (default 7) attempts of 20 s each.
+  max=${VO_READY_ATTEMPTS:-7}
+  for ((attempt = 1; attempt <= max; attempt++)); do
     started=$SECONDS
     with_timeout 20 osascript -e 'tell application "VoiceOver" to return content of last phrase' >/dev/null 2>&1
     rc=$?
@@ -1244,12 +1350,13 @@ phase2_voiceover() {
       ready=1
       break
     fi
-    log "VoiceOver did not answer (attempt $attempt of 3)"
+    log "VoiceOver did not answer (attempt $attempt of $max)"
     # A VoiceOver that started before its AppleScript setting was on answers "return
     # name" but fails every "content of" call at once (error -1728) until it is
-    # restarted. A fast failure on the first attempt means that, so restart once. A
-    # timeout (124) may be a permission prompt, so it never restarts VoiceOver.
-    if [ "$attempt" = 1 ] && [ "$rc" != 124 ] && [ $((SECONDS - started)) -lt 3 ]; then
+    # restarted. A fast failure on any attempt means that, so restart once per run.
+    # A timeout (124) may be a permission prompt, so it never restarts VoiceOver.
+    if [ "$vo_restarted" = 0 ] && [ "$rc" != 124 ] && [ $((SECONDS - started)) -lt 3 ]; then
+      vo_restarted=1
       log "VoiceOver scripting is not active; restarting VoiceOver once"
       with_timeout 10 osascript -e 'tell application "VoiceOver" to quit' >/dev/null 2>&1
       killall VoiceOver >/dev/null 2>&1
@@ -1335,18 +1442,19 @@ phase2_voiceover() {
   vo_press
   sleep 1
   vo_dblclick
-  if ! vo_wait_text "Are you sure you want to install this profile" 20; then
+  if ! vo_wait_text "Are you sure you want to install this profile" "$sheet_secs"; then
     log "the install sheet did not show after the first double-click; double-clicking once more"
     vo_dblclick
-    if ! vo_wait_text "Are you sure you want to install this profile" 20; then
+    if ! vo_wait_text "Are you sure you want to install this profile" "$sheet_secs"; then
       log "the install sheet was not reached"
       return 5
     fi
   fi
   vo_press
 
-  # The unsigned-profile warning, or the install already running, shows within 15 s.
-  for ((i = 0; i < 15; i++)); do
+  # The unsigned-profile warning, or the install already running, shows within
+  # warn_secs (40 s by default).
+  for ((i = 0; i < warn_secs; i++)); do
     s=$(vo_state)
     if grep -qF "author of this profile is unknown" <<< "$s"; then
       state_seen=warning
@@ -1382,7 +1490,7 @@ phase2_voiceover() {
       log "no unsigned-profile warning: the install is already running"
       ;;
     *)
-      log "neither the unsigned-profile warning nor the install showed within 15 s; the enrollment check decides"
+      log "neither the unsigned-profile warning nor the install showed within ${warn_secs} s; the enrollment check decides"
       ;;
   esac
 
@@ -1735,6 +1843,14 @@ func (m *Manager) autoEnroll(t *Task, name, profileID string) error {
 	if vm == nil {
 		return fmt.Errorf("VM %q not found", name)
 	}
+	// One dismissal for the whole run, however many boot settle waits showed the
+	// countdown popup. Dismissing once per wait would run up to three pkill calls.
+	settleShown := false
+	defer func() {
+		if settleShown {
+			m.dismissSettleNotice(name)
+		}
+	}()
 
 	if state != "running" {
 		m.appendTaskOutput(t, "VM is stopped — starting it first\n")
@@ -1747,6 +1863,13 @@ func (m *Manager) autoEnroll(t *Task, name, profileID string) error {
 	m.appendTaskOutput(t, "Waiting for the guest to accept commands\n")
 	if !m.waitForGuestReady(t.ctx, name, 2*time.Minute) {
 		return fmt.Errorf("the guest never accepted commands over the guest agent or SSH")
+	}
+	// Before the profile push too, so the push is also after the boot settle.
+	if m.waitBootSettle(t, name) {
+		settleShown = true
+	}
+	if err := t.ctx.Err(); err != nil {
+		return err
 	}
 
 	// An explicitly chosen Jamf server profile is always pushed, replacing any
@@ -1808,6 +1931,36 @@ func (m *Manager) autoEnroll(t *Task, name, profileID string) error {
 		m.appendTaskOutput(t, res.Stderr)
 	}
 
+	// A fresh clone can answer "not ready" before its guest session is up, and
+	// under load VoiceOver can stall so a sheet is missed. A failed run leaves the
+	// guest in a bad UI state (dialogs, System Settings, VoiceOver cycles), and
+	// retries in the same boot kept failing. So each retry restarts the VM for a
+	// clean session. The profile is already on the Desktop and survives the
+	// restart, so it is not pushed again. The last run's result decides the
+	// outcome from here on.
+	runs := 1
+	restartFailure := ""
+	for enrollRetryable(res.Stdout) && t.ctx.Err() == nil && runs < enrollMaxRuns {
+		m.appendTaskOutput(t, fmt.Sprintf("The enrollment did not complete (see above); restarting the VM for a clean session (run %d of %d next)\n",
+			runs+1, enrollMaxRuns))
+		if reason := m.restartForEnrollRetry(t, name); reason != "" {
+			restartFailure = reason
+			break
+		}
+		if m.waitBootSettle(t, name) {
+			settleShown = true
+		}
+		if t.ctx.Err() != nil {
+			break
+		}
+		res = m.execInGuest(t.ctx, name, autoEnrollScript, password)
+		runs++
+		m.appendTaskOutput(t, res.Stdout)
+		if res.Stderr != "" {
+			m.appendTaskOutput(t, res.Stderr)
+		}
+	}
+
 	m.refreshMDMStatus(name)
 	m.broadcast()
 
@@ -1827,7 +1980,173 @@ func (m *Manager) autoEnroll(t *Task, name, profileID string) error {
 		m.mu.Unlock()
 		m.broadcast()
 	}
+	if restartFailure != "" {
+		// The last run's result would hide that the retry never started.
+		return enrollRestartError(restartFailure)
+	}
 	return enrollResultError(res.Stdout, res.Error)
+}
+
+// enrollMaxRuns caps the enrollment script runs for one auto enroll, the first
+// run included.
+const enrollMaxRuns = 3
+
+// enrollBootSettle is how long a VM is left alone after it starts, before
+// enrollment touches it. macOS dialogs stall VoiceOver in the first minute of a
+// fresh session. Measured: 12 of 12 clones enrolled on the first run when
+// enrollment started 90 s after boot, against 9 of 12 without the wait.
+const enrollBootSettle = 90 * time.Second
+
+// settleRemaining returns how much of settle is still left, counting from
+// startedAt. It is 0 when startedAt is zero (unknown), when startedAt is in the
+// future (treated as unknown), or when settle has already passed. Otherwise it
+// is between 0 and settle.
+func settleRemaining(startedAt, now time.Time, settle time.Duration) time.Duration {
+	if settle <= 0 || startedAt.IsZero() {
+		return 0
+	}
+	elapsed := now.Sub(startedAt)
+	if elapsed < 0 || elapsed >= settle {
+		return 0
+	}
+	return settle - elapsed
+}
+
+// waitBootSettle waits until the VM named name has been up for enrollBootSettle,
+// measured from its StartedAt. It does nothing when the VM started long ago, so a
+// VM that was already running is not delayed. While it waits, the guest shows a
+// countdown popup (settle_notice.go). It returns true when it showed one, so the
+// caller knows to dismiss it. The caller checks t.ctx.Err() afterwards.
+func (m *Manager) waitBootSettle(t *Task, name string) bool {
+	m.mu.Lock()
+	var startedAt time.Time
+	if vm := m.vms[name]; vm != nil {
+		startedAt = vm.StartedAt
+	}
+	m.mu.Unlock()
+	left := settleRemaining(startedAt, time.Now(), enrollBootSettle)
+	if left <= 0 {
+		return false
+	}
+	secs := int((left + time.Second - 1) / time.Second) // round up, so it never reads 0 s
+	m.appendTaskOutput(t, fmt.Sprintf("Letting the VM settle for %d s after boot (macOS dialogs slow the first minute of a fresh session)\n", secs))
+	m.showSettleNotice(t.ctx, name, secs)
+	select {
+	case <-t.ctx.Done():
+	case <-time.After(left):
+	}
+	return true
+}
+
+// enrollRetryable reports whether a failed enrollment run is worth another
+// run. The "not ready yet" codes qualify, and so does NOT_ENROLLED, where the
+// install sheet or the unsigned warning was missed (VoiceOver stalled under
+// load). A run that enrolled, or that may have left the authorization right
+// relaxed, is never retried.
+func enrollRetryable(stdout string) bool {
+	if strings.Contains(stdout, "RESULT=ENROLLED") ||
+		strings.Contains(stdout, "WARNING=RIGHT_NOT_RESTORED") {
+		return false
+	}
+	return strings.Contains(stdout, "RESULT=VO_NOT_READY") ||
+		strings.Contains(stdout, "RESULT=SCREEN_LOCKED") ||
+		strings.Contains(stdout, "RESULT=NOT_ENROLLED")
+}
+
+// restartForEnrollRetry restarts the VM for another enrollment run. It keeps the
+// current run's settings (headless, "Run with arguments") as /api/restart does.
+// It returns "" once the VM has started again and the guest answers, or the
+// reason it did not. The reason is also written to the task log, with "it was
+// left stopped" when the VM is not running at that point.
+func (m *Manager) restartForEnrollRetry(t *Task, name string) string {
+	m.mu.Lock()
+	var prevStart time.Time
+	opts := runOptions{}
+	if vm := m.vms[name]; vm != nil {
+		prevStart = vm.StartedAt
+		opts = runOptions{Headless: vm.Headless, Override: vm.RunOverride}
+	}
+	busy := m.busy[name]
+	m.mu.Unlock()
+
+	notRestarted := func(reason string) string {
+		m.mu.Lock()
+		running := false
+		if vm := m.vms[name]; vm != nil {
+			running = vm.State == "running" || vm.State == "starting"
+		}
+		m.mu.Unlock()
+		line := "The VM could not be restarted for a retry: " + reason
+		if !running {
+			line += "; it was left stopped"
+		}
+		m.appendTaskOutput(t, line+"\n")
+		return reason
+	}
+
+	// doStop and doRun return without doing anything while the VM is busy, so
+	// that case is checked here rather than trusted to the wait below.
+	if busy {
+		return notRestarted("the VM was busy")
+	}
+	m.doStop(name)
+	if t.ctx.Err() != nil {
+		return notRestarted("the task was cancelled")
+	}
+	m.mu.Lock()
+	busy = m.busy[name]
+	m.mu.Unlock()
+	if busy {
+		return notRestarted("the VM was busy")
+	}
+	m.doRun(name, "auto-enroll", opts)
+	if t.ctx.Err() != nil {
+		return notRestarted("the task was cancelled")
+	}
+	if !m.waitForState(t.ctx, name, "running", 3*time.Minute) {
+		if t.ctx.Err() != nil {
+			return notRestarted("the task was cancelled")
+		}
+		return notRestarted("the VM did not start again")
+	}
+	// A running VM from before the stop also passes waitForState, so the start
+	// time must have moved on.
+	m.mu.Lock()
+	var curStart time.Time
+	if vm := m.vms[name]; vm != nil {
+		curStart = vm.StartedAt
+	}
+	m.mu.Unlock()
+	if !restartedSince(prevStart, curStart) {
+		return notRestarted("the VM did not start again")
+	}
+	if !m.waitForGuestReady(t.ctx, name, 2*time.Minute) {
+		if t.ctx.Err() != nil {
+			return notRestarted("the task was cancelled")
+		}
+		return notRestarted("the guest did not answer after the restart")
+	}
+	return ""
+}
+
+// restartedSince reports whether a VM whose StartedAt was prev has started
+// again, so cur must be a real start time and newer than prev. A zero prev means
+// no earlier start was known, so any real start counts.
+func restartedSince(prev, cur time.Time) bool {
+	if cur.IsZero() {
+		return false
+	}
+	if prev.IsZero() {
+		return true
+	}
+	return cur.After(prev)
+}
+
+// enrollRestartError is returned when enrollment did not complete and the retry
+// could not restart the VM. It replaces the previous run's result error, so the
+// reason is the part that matters. reason is a short plain phrase.
+func enrollRestartError(reason string) error {
+	return errors.New("enrollment did not complete, and the VM could not be restarted for another try: " + reason)
 }
 
 // enrollResultError turns the enrollment script's output into the error

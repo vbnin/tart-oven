@@ -206,6 +206,42 @@ test("mdmCell distinguishes enrolled, unenrolled and never-probed VMs", () => {
   }
 });
 
+test("jamfStateTags shows MDM Ready and Auto Enroll only with Jamf features on", () => {
+  const jamfStateTags = evaluateFunction("jamfStateTags", {});
+  const mdmTag = '<span class="tag" title="The Enable Auto-Enrollment Capabilities script ran on this VM">MDM Ready</span>';
+  const autoTag = '<span class="tag" title="This VM enrolls itself at its next boot">Auto Enroll</span>';
+
+  const both = jamfStateTags({ mdmReady: true, autoEnroll: true }, true);
+  assert.equal(both, mdmTag + autoTag);
+
+  assert.equal(jamfStateTags({ mdmReady: true, autoEnroll: false }, true), mdmTag);
+  assert.equal(jamfStateTags({ mdmReady: false, autoEnroll: true }, true), autoTag);
+  assert.equal(jamfStateTags({}, true), "");
+
+  // Jamf features are opt-in: nothing is shown, even when both flags are set.
+  assert.equal(jamfStateTags({ mdmReady: true, autoEnroll: true }, false), "");
+  assert.equal(jamfStateTags({ mdmReady: true, autoEnroll: true }, undefined), "");
+});
+
+test("updatePrepGoldenButton enables the base VM button only with a running local VM", () => {
+  const buttons = { prepGoldenBtn: {} };
+  const update = evaluateFunction("updatePrepGoldenButton", {
+    document: { getElementById: id => buttons[id] },
+    isOCI: source => source === "oci",
+    latest: null,
+    prepGoldenInFlight: false,
+  });
+
+  update([{ name: "base", source: "local", state: "running" }]);
+  assert.equal(buttons.prepGoldenBtn.disabled, false);
+
+  update([{ name: "img", source: "oci", state: "running" }]);
+  assert.equal(buttons.prepGoldenBtn.disabled, true, "OCI images are not VMs to prepare");
+
+  update([{ name: "base", source: "local", state: "stopped" }]);
+  assert.equal(buttons.prepGoldenBtn.disabled, true);
+});
+
 test("internetCell looks like the SSH check: dot plus OK / KO, same colours", () => {
   const internetCell = evaluateFunctions(["channelBadge", "internetCell"], "internetCell", {
     esc: (v) => String(v), latest: { config: {} },
@@ -1460,7 +1496,7 @@ test("renderTable toggles emptyDashboardHero visibility based on local VM count"
   };
 
   const renderTable = evaluateFunctions(
-    ["isOCI", "renderOCIImages", "guestUserFor", "isLive", "snapshotsCell", "renderTable", "updateVmSelectionUI", "pruneVmSelection"],
+    ["isOCI", "renderOCIImages", "guestUserFor", "isLive", "snapshotsCell", "renderTable", "updateVmSelectionUI", "pruneVmSelection", "jamfStateTags"],
     "renderTable",
     {
       document,
@@ -1496,6 +1532,47 @@ test("renderTable toggles emptyDashboardHero visibility based on local VM count"
   // When a local VM exists, empty hero card is hidden
   renderTable([{ name: "sequoia-clone-1", source: "local", state: "stopped" }]);
   assert.equal(hero.style.display, "none");
+});
+
+test("renderTable shows the auto-enrollment tags only when Jamf features are on", () => {
+  const tbody = { innerHTML: "", querySelectorAll: () => [] };
+  const ids = {
+    emptyDashboardHero: { style: { display: "" } },
+    localVmRows: tbody,
+    ociImageRows: { innerHTML: "", querySelectorAll: () => [] },
+    ociPanel: { classList: createMockClassList() },
+    showRunningOnly: { checked: false },
+    vmSearch: { value: "" },
+  };
+  const document = { getElementById: id => ids[id] || null, querySelectorAll: () => [] };
+  const vms = [{ name: "base", source: "local", state: "stopped", mdmReady: true, autoEnroll: true }];
+
+  const renderFor = (showJamfFeatures) => {
+    const renderTable = evaluateFunctions(
+      ["isOCI", "renderOCIImages", "guestUserFor", "isLive", "snapshotsCell", "renderTable", "updateVmSelectionUI", "pruneVmSelection", "jamfStateTags"],
+      "renderTable",
+      {
+        document, selectedVMNames: new Set(), esc: (s) => s, jsArg: (s) => s,
+        latest: { config: { showJamfFeatures }, vms },
+        fmtAgo: () => "", fmtDateTime: () => "", fmtRemaining: () => "",
+        tagsHtml: () => "", accessCell: () => "", infoCell: () => "", mdmCell: () => "",
+        internetCell: () => "", agentInstallButton: () => "", vmControlButtons: () => "",
+        isRunningOnly: () => false, guestAgentInfo: { available: false }, openRowMenuName: "",
+        positionRowMenu: () => {}, updateVmScrollHints: () => {}, fitActionsColumn: () => {},
+        sortRows: (_table, rows) => rows,
+      }
+    );
+    tbody.innerHTML = "";
+    renderTable(vms);
+    return tbody.innerHTML;
+  };
+
+  const on = renderFor(true);
+  assert.match(on, />MDM Ready<\/span>/);
+  assert.match(on, />Auto Enroll<\/span>/);
+
+  const off = renderFor(false);
+  assert.ok(!/MDM Ready|Auto Enroll/.test(off), "Jamf tags must stay hidden with Jamf features off");
 });
 
 test("Auto-open wizard triggers when firstRunCompleted is false and local VM count is 0", () => {

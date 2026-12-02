@@ -3035,6 +3035,16 @@ function mdmCell(vm) {
     '<span class="mdm-label">Enrolled</span>' + server;
 }
 
+// Auto-enrollment state tags. They belong to Jamf features, so nothing is
+// shown unless "Display Jamf-related features" is on.
+function jamfStateTags(vm, jamfOn) {
+  if (!jamfOn) return "";
+  let html = "";
+  if (vm.mdmReady) html += '<span class="tag" title="The Enable Auto-Enrollment Capabilities script ran on this VM">MDM Ready</span>';
+  if (vm.autoEnroll) html += '<span class="tag" title="This VM enrolls itself at its next boot">Auto Enroll</span>';
+  return html;
+}
+
 // Tags displayed as chips (user-defined tags in accent color).
 function tagsHtml(vm) {
   if (!vm.tags || !vm.tags.length) return '';
@@ -4696,6 +4706,7 @@ function renderTable(vms) {
     updateVmScrollHints();
     return;
   }
+  const jamfOn = !!(latest && latest.config && latest.config.showJamfFeatures === true);
   tbody.innerHTML = filtered.map(vm => {
     const n = esc(vm.name);
     const q = jsArg(vm.name);
@@ -4705,6 +4716,7 @@ function renderTable(vms) {
     if ((vm.snapshots || []).some(sn => sn.state === "running" || sn.state === "starting")) tagList.push('<span class="tag warn" title="A snapshot of this VM is running; it shares this VM\'s MAC address, so this VM can\'t start until it stops.">snapshot running</span>');
     if (vm.lease) tagList.push('<span class="tag" title="' + esc("Agent VM, owner " + vm.lease.owner) + '">agent</span>');
     if (vm.bootFailed) tagList.push('<button class="tag warn tag-clear" title="Clear boot failure status" onclick="clearBootFailure(\'' + q + '\')">boot failure ✕</button>');
+    tagList.push(jamfStateTags(vm, jamfOn));
     const userTags = tagsHtml(vm);
     const allTags = tagList.join("") + userTags;
     const tags = allTags ? '<div class="tags">' + allTags + '</div>' : "";
@@ -6071,6 +6083,7 @@ async function prepGoldenImage() {
   }
 }
 el("prepGoldenBtn").onclick = prepGoldenImage;
+
 el("checkCompatBtn").onclick = checkEnrollReadiness;
 
 const READINESS_LABELS = {
