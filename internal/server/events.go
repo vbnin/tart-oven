@@ -34,6 +34,7 @@ func (m *Manager) snapshot() stateSnapshot {
 		v.Template = strings.Contains(v.Name, templateMarker)
 		v.Excluded = excluded[v.Name]
 		v.Busy = m.busy[v.Name]
+		v.Enrolling = m.enrollingLocked(v.Name)
 		v.SSHPasswordSet = vm.SSHPassword != ""
 		v.SSHPassword = "" // write-only from clients; never echo the stored value
 		vms = append(vms, &v)

@@ -12,6 +12,19 @@ A few terms appear throughout:
 - **MDM / Jamf Pro** — the system that manages enrolled Macs. Tart Oven can prepare
   a VM for enrollment and report whether a guest is enrolled.
 
+## 2.5.0 (2026-12-08)
+
+### Added
+
+- **Busy port fallback.** If another program uses Tart Oven's port when it starts (9000 on a fresh install), Tart Oven now takes the next free port and saves it in **Configuration**, so the installer's dashboard and `tart-oven open` use it. A port you give with `-listen` is never changed, and a Tart Oven already running on a port is never moved.
+- **`tart-oven uninstall [--all] [--yes]`.** Run `sudo tart-oven uninstall` to remove Tart Oven and keep Tart and your VMs. Add `--all` to also delete every VM and the image cache. See [Uninstall Tart Oven](README.md#uninstall-tart-oven).
+- **Enrolling status.** While a VM is being enrolled, its **MDM** cell shows an orange **Enrolling**. It returns to the result of the check when the enrollment ends.
+
+### Changed
+
+- **The uninstall script is gone.** `scripts/uninstall-tart-oven.sh` is replaced by the command above. The old "Reset settings" and "Delete Tart Oven + Tart" levels no longer exist: Tart itself is never removed.
+- **The installer waits for the server before it opens the dashboard,** instead of waiting a fixed 5 seconds.
+
 ## 2.4.2 (2026-12-02)
 
 ### Added

@@ -1468,3 +1468,18 @@ func TestBulkDeleteButtonSitsLeftOfCreate(t *testing.T) {
 		t.Error("the trash button must start hidden and use the red danger style")
 	}
 }
+
+// The MDM cell shows an amber, pulsing "Enrolling" while an enroll task runs,
+// and the MDM column sorts it above Enrolled.
+func TestMdmCellShowsEnrollingInAmber(t *testing.T) {
+	b, err := Content.ReadFile("index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(b)
+	for _, want := range []string{`vm.enrolling`, `mdm-label enrolling">Enrolling</span>`, `.mdm-label.enrolling { color: var(--amber); font-weight: 600; }`, `ssh-dot amber" title="Enrollment is running"`} {
+		if !strings.Contains(html, want) {
+			t.Errorf("index.html must contain %q", want)
+		}
+	}
+}

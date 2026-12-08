@@ -206,6 +206,45 @@ test("mdmCell distinguishes enrolled, unenrolled and never-probed VMs", () => {
   }
 });
 
+test("mdmCell shows Enrolling in amber ahead of every other MDM state", () => {
+  const mdmCell = evaluateFunctions(["consoleURL", "mdmCell"], "mdmCell", {
+    esc: (v) => String(v),
+  });
+
+  const running = [
+    { enrolling: true, mdmCheckedAt: "2026-08-24T12:00:00Z", mdmEnrolled: true, mdmServer: "https://emeia.jamfce.com/mdm/ServerURL" },
+    { enrolling: true, mdmCheckedAt: "2026-08-24T12:00:00Z", mdmEnrolled: false },
+    { enrolling: true },
+  ];
+  for (const vm of running) {
+    const out = mdmCell(vm);
+    assert.match(out, /ssh-dot amber/);
+    assert.match(out, /<span class="mdm-label enrolling">Enrolling<\/span>/);
+    assert.match(out, /title="Enrollment is running"/);
+    assert.doesNotMatch(out, /ssh-dot (green|red|grey)/, "no other state may show while enrolling");
+    assert.doesNotMatch(out, /Not enrolled|>Enrolled</, "no other label may show while enrolling");
+  }
+
+  // Without the flag, the existing states are unchanged.
+  assert.match(mdmCell({ enrolling: false, mdmCheckedAt: "2026-08-24T12:00:00Z", mdmEnrolled: true }), /ssh-dot green/);
+  assert.match(mdmCell({ enrolling: false, mdmCheckedAt: "2026-08-24T12:00:00Z", mdmEnrolled: false }), /ssh-dot red/);
+  assert.match(mdmCell({ enrolling: false }), /ssh-dot grey/);
+});
+
+test("the MDM sort puts Enrolling first, then Enrolled, Not enrolled and never-checked last", () => {
+  const isSet = t => t && !String(t).startsWith("0001");
+  const SORT_GETTERS = extractConstObject("SORT_GETTERS", { isSet });
+  const mdm = SORT_GETTERS.local.mdm;
+  const checked = "2026-08-24T12:00:00Z";
+
+  assert.equal(mdm({ enrolling: true }), 2);
+  assert.equal(mdm({ enrolling: true, mdmCheckedAt: checked, mdmEnrolled: false }), 2, "enrolling wins over not enrolled");
+  assert.equal(mdm({ mdmCheckedAt: checked, mdmEnrolled: true }), 1);
+  assert.equal(mdm({ mdmCheckedAt: checked, mdmEnrolled: false }), 0);
+  assert.equal(mdm({}), null);
+  assert.equal(mdm({ mdmCheckedAt: "0001-01-01T00:00:00Z" }), null);
+});
+
 test("jamfStateTags shows MDM Ready and Auto Enroll only with Jamf features on", () => {
   const jamfStateTags = evaluateFunction("jamfStateTags", {});
   const mdmTag = '<span class="tag" title="The Enable Auto-Enrollment Capabilities script ran on this VM">MDM Ready</span>';
@@ -1205,11 +1244,11 @@ function createMockClassList(initialClasses = []) {
 
 
 // Evaluates a top-level `const NAME = {...};` object literal from index.html.
-function extractConstObject(name) {
+function extractConstObject(name, globals = {}) {
   const start = html.indexOf("const " + name + " = ");
   assert.notEqual(start, -1, "missing const " + name);
   const end = html.indexOf("\n};", start);
-  return vm.runInNewContext("(" + html.slice(start + ("const " + name + " = ").length, end + 2) + ")");
+  return vm.runInNewContext("(" + html.slice(start + ("const " + name + " = ").length, end + 2) + ")", globals);
 }
 
 function wizardGlobals(extra) {

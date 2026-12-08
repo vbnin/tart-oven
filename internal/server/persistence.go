@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"log"
 	"os"
 	"time"
@@ -180,23 +181,29 @@ func (m *Manager) pruneHistory() {
 	m.history = kept
 }
 
-// save writes state atomically. Caller MUST hold m.mu.
+// save writes state atomically and logs any failure. Caller MUST hold m.mu.
 func (m *Manager) save() {
+	if err := m.saveErr(); err != nil {
+		log.Print(err)
+	}
+}
+
+// saveErr writes state atomically and returns the failure. Caller MUST hold m.mu.
+func (m *Manager) saveErr() error {
 	if m.statePath == "" {
-		return // a Manager built without a state file (tests) must not write one into the working directory
+		return nil // a Manager built without a state file (tests) must not write one into the working directory
 	}
 	p := persisted{Config: m.cfg, VMs: m.vms, History: m.history}
 	data, err := json.MarshalIndent(p, "", "  ")
 	if err != nil {
-		log.Printf("marshal state: %v", err)
-		return
+		return fmt.Errorf("marshal state: %w", err)
 	}
 	tmp := m.statePath + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		log.Printf("write state: %v", err)
-		return
+		return fmt.Errorf("write state: %w", err)
 	}
 	if err := os.Rename(tmp, m.statePath); err != nil {
-		log.Printf("rename state: %v", err)
+		return fmt.Errorf("rename state: %w", err)
 	}
+	return nil
 }

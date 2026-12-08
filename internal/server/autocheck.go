@@ -59,12 +59,19 @@ func (m *Manager) autoCheckWantsLocked(name string, vm *VM, now time.Time) bool 
 	if !vm.StartedAt.IsZero() && now.Sub(vm.StartedAt) < autoCheckBootGrace {
 		return false
 	}
+	return !m.enrollingLocked(name)
+}
+
+// enrollingLocked reports whether an enroll task for this VM is running. The
+// snapshot shows it as "Enrolling", and the auto-check skips the VM meanwhile.
+// Caller holds mu.
+func (m *Manager) enrollingLocked(name string) bool {
 	for _, t := range m.tasks {
 		if t.Kind == "enroll" && t.Target == name && t.Status == "running" {
-			return false
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 // autoCheckTargets lists the running VMs worth checking now.
