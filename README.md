@@ -4,10 +4,10 @@ Tart Oven is a local web console for managing [Tart](https://github.com/openai/t
 
 Tart Oven runs on macOS and manages macOS virtual machines.
 
-Current release: **2.4.2** · [Changelog](CHANGELOG.md)
+Current release: **2.5.0** · [Changelog](CHANGELOG.md)
 
 <p align="center">
-  <img src="assets/screenshots/Tart%20Oven%20Screenshot%201.png" alt="Tart Oven screenshot 1" width="900">
+  <img src="assets/screenshots/dashboard.png" alt="The Tart Oven dashboard: local VMs with their state, access, internet and MDM status, one of them enrolling" width="900">
 </p>
 
 ## Prerequisites
@@ -28,13 +28,13 @@ Tart Oven limits the host to two running VMs at a time. Apple's macOS license al
 
 ### 1. Install Tart Oven
 
-Download `TartOven-2.4.2.pkg` from the [release page](https://github.com/vbnin/tart-oven/releases).
+Download `TartOven-2.5.0.pkg` from the [release page](https://github.com/vbnin/tart-oven/releases).
 
 Open the package in Finder or install it from Terminal:
 
 ```sh
 cd "$HOME/Downloads"
-sudo installer -pkg "./TartOven-2.4.2.pkg" -target /
+sudo installer -pkg "./TartOven-2.5.0.pkg" -target /
 ```
 
 The package installs:
@@ -161,6 +161,7 @@ tart-oven restart
 tart-oven status    # running or not, version and URL
 tart-oven token generate   # create or rotate the dashboard access token
 tart-oven token revoke     # remove the token
+sudo tart-oven uninstall   # remove Tart Oven from this Mac (see Uninstall Tart Oven)
 ```
 
 `tart-oven` with no command runs the server in the foreground, which is what the LaunchAgent does. If **Launch at login** is off, `start` runs the server without launchd until you stop it or log out.
@@ -298,6 +299,8 @@ Important defaults include:
 
 Restart Tart Oven after changing **Listen**.
 
+If another program already uses the **Listen** port when Tart Oven starts (port 9000 on a fresh install), Tart Oven uses the next free port, up to 50 above it, and saves that address in the configuration. `tart-oven open`, `status` and the other commands read the saved address, so they find it. A port you give with `-listen` is never changed, and a Tart Oven that is already running on a port is never moved.
+
 ### Scheduler
 
 The scheduler can rotate stopped local VMs in sequential or random order.
@@ -352,6 +355,7 @@ The **MDM** column is updated when Tart Oven probes a guest:
 - Grey means it has not been checked.
 - Red means no enrollment was reported.
 - Green shows an enrolled server.
+- Orange, pulsing, with the word **Enrolling**, means an enrollment is running on that VM now. It goes back to the result of the check when the enrollment ends.
 
 Jamf invitation values, Jamf School network and location IDs, and guest SSH passwords are stored locally in `~/.tart-oven/state.json`. The file is owner-only, but the values are not encrypted.
 
@@ -636,22 +640,17 @@ On macOS 15 or later, Tart may require the host user's `login.keychain` to exist
 
 ## Uninstall Tart Oven
 
-`scripts/uninstall-tart-oven.sh` resets or removes Tart Oven. Run it from the repository (or paste it into a Jamf Pro script) with `sudo`; it shows a menu:
+Run `sudo tart-oven uninstall` in Terminal. It shows what it will remove, asks `Continue? [y/N]`, then stops Tart Oven and removes the app, its launch agent, the `tart-oven` command, the settings in `~/.tart-oven` (tokens, HTTPS certificate, sign-in), the logs, the guest agent files it staged in the shared folder, and the installer receipt. It keeps Tart and all your VMs and downloaded images.
 
 ```bash
-sudo ./scripts/uninstall-tart-oven.sh
+sudo tart-oven uninstall            # remove Tart Oven, keep Tart and your VMs
+sudo tart-oven uninstall --all      # also delete every VM and the downloaded images
+sudo tart-oven uninstall --yes      # no question, for scripts and Jamf Pro
 ```
 
-| Option | What it does | What stays |
-|---|---|---|
-| 1. Reset settings | Clears the saved settings, tokens, HTTPS certificate and sign-in, then restarts Tart Oven. | The app, Tart and your VMs |
-| 2. Delete Tart Oven | Removes the app, its launch agent, settings and logs. | Tart and your VMs |
-| 3. Delete Tart Oven + Tart | Also removes Tart and stops any running VM. | Your VMs |
-| 4. Delete everything | Also deletes every VM and downloaded image. | Nothing |
+`--all` also deletes every VM in your VM storage folder and Tart's image cache in `~/.tart`. It refuses while a VM is running, and you must type `DELETE` to confirm (or pass `--yes`). It only deletes a VM storage folder inside `/Users/Shared`, inside your home folder (but not Documents, Library or another standard folder), or inside a disk in `/Volumes`. A storage path anywhere else, a whole disk, or a symbolic link is refused and nothing is removed.
 
-Options 1–3 ask for confirmation. Option 4 shows the storage folder it will delete and needs you to type `DELETE`. To skip the menu, pass the option number, for example `sudo ./scripts/uninstall-tart-oven.sh 2`; it then asks no questions.
-
-The script does not remove a Tart installed with Homebrew (`brew uninstall tart`) or a guest agent installed inside a VM.
+It does not remove Tart (`brew uninstall tart` if you installed it with Homebrew) or a guest agent installed inside a VM.
 
 ## Build from source
 
@@ -694,18 +693,18 @@ Tart and the Tart guest agent are separate projects under their own licenses (FS
 ## Screenshots
 
 <p align="center">
-  <img src="assets/screenshots/Tart%20Oven%20Screenshot%202.png" alt="Tart Oven screenshot 2" width="900">
+  <img src="assets/screenshots/create-vms.png" alt="VM Management: clone VMs from a template" width="900">
 </p>
 
 <p align="center">
-  <img src="assets/screenshots/Tart%20Oven%20Screenshot%203.png" alt="Tart Oven screenshot 3" width="900">
+  <img src="assets/screenshots/edit-vm.png" alt="Edit VM: CPU, memory, display, hostname and SSH settings" width="900">
 </p>
 
 <p align="center">
-  <img src="assets/screenshots/Tart%20Oven%20Screenshot%204.png" alt="Tart Oven screenshot 4" width="900">
+  <img src="assets/screenshots/terminal.png" alt="The VM terminal: run commands in a guest through the guest agent" width="900">
 </p>
 
 <p align="center">
-  <img src="assets/screenshots/Tart%20Oven%20Screenshot%205.png" alt="Tart Oven screenshot 5" width="900">
+  <img src="assets/screenshots/configuration.png" alt="Configuration: Server Settings with the listen address" width="900">
 </p>
 

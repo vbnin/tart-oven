@@ -12,10 +12,13 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"tart-oven/internal/auth"
 )
@@ -46,6 +49,7 @@ Commands:
   crash-reports <vm> [app]   list the VM's crash reports, newest first
   crash-report <vm> <file>    print one crash report from the VM
   mcp             serve the agent API to an AI client over stdio (MCP); see README
+  uninstall [--all] [--yes]   remove Tart Oven from this Mac (run with sudo); --all also deletes every VM and the image cache
   help            show this help
 
 Flags (serve only):
@@ -297,6 +301,13 @@ func runCommand(cmd, statePath string, args ...string) int {
 		}
 	case "token":
 		err = c.token(args)
+	case "uninstall":
+		all, yes, uerr := uninstallArgs(args)
+		if uerr != nil {
+			fmt.Fprintln(os.Stderr, uerr)
+			return 2
+		}
+		err = newUninstall(statePath, all, yes).uninstall()
 	case "mcp":
 		return runMCP(statePath)
 	case "help", "-h", "--help":
@@ -311,6 +322,196 @@ func runCommand(cmd, statePath string, args ...string) int {
 		return 1
 	}
 	return 0
+}
+
+// newUninstall wires the uninstall to this Mac. When run through sudo, the
+// server is reached through the sudo user's own state.json, because sudo may
+// leave HOME at /var/root and the server could listen on a custom port.
+func newUninstall(statePath string, all, yes bool) *selfUninstall {
+	sudoUser := os.Getenv("SUDO_USER")
+	c := newCLI(uninstallStatePath(statePath, sudoUser, consoleOwner, lookupAccount))
+	return &selfUninstall{
+		all:         all,
+		yes:         yes,
+		terminal:    isTerminal(os.Stdin),
+		in:          os.Stdin,
+		out:         os.Stdout,
+		euid:        os.Geteuid(),
+		sudoUser:    sudoUser,
+		consoleUser: consoleOwner,
+		lookupUser:  lookupAccount,
+		run: func(name string, args ...string) error {
+			return exec.Command(name, args...).Run()
+		},
+		runningVMs: c.runningVMs,
+		stopServer: func() error {
+			if c.running() {
+				return c.stop()
+			}
+			return nil
+		},
+	}
+}
+
+// uninstallStatePath picks the state.json the uninstall reads. The user is
+// SUDO_USER, else the console owner, resolved once; that user's home holds the
+// server's state. If no user or no home is found, statePath is kept.
+func uninstallStatePath(statePath, sudoUser string, consoleUser func() (string, error), lookup func(string) (int, string, error)) string {
+	name := sudoUser
+	if name == "" && consoleUser != nil {
+		name, _ = consoleUser()
+	}
+	if name == "" {
+		return statePath
+	}
+	if _, home, err := lookup(name); err == nil && home != "" {
+		return filepath.Join(home, ".tart-oven", "state.json")
+	}
+	return statePath
+}
+
+// isTerminal reports whether f is a terminal. It asks the kernel with TIOCGETA,
+// which only succeeds on a tty; a character device such as /dev/null does not pass.
+func isTerminal(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+	rc, err := f.SyscallConn()
+	if err != nil {
+		return false
+	}
+	var tty bool
+	rc.Control(func(fd uintptr) {
+		var t syscall.Termios
+		_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, syscall.TIOCGETA, uintptr(unsafe.Pointer(&t)))
+		tty = errno == 0
+	})
+	return tty
+}
+
+// consoleOwner names the user who owns /dev/console, the one logged in at the desk.
+func consoleOwner() (string, error) {
+	fi, err := os.Stat("/dev/console")
+	if err != nil {
+		return "", err
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return "", errors.New("cannot read the owner of /dev/console")
+	}
+	acc, err := user.LookupId(strconv.FormatUint(uint64(st.Uid), 10))
+	if err != nil {
+		return "", err
+	}
+	return acc.Username, nil
+}
+
+// lookupAccount returns the numeric uid and home folder of a user account.
+func lookupAccount(name string) (int, string, error) {
+	acc, err := user.Lookup(name)
+	if err != nil {
+		return 0, "", err
+	}
+	uid, err := strconv.Atoi(acc.Uid)
+	if err != nil {
+		return 0, "", err
+	}
+	return uid, acc.HomeDir, nil
+}
+
+// runningVMs lists the running VMs. It asks the server and also looks for Tart
+// processes, so a VM started by hand (under ~/.tart, say) is seen too. When the
+// server does not answer, the processes are the only source.
+func (c *cli) runningVMs() ([]string, error) {
+	return unionRunningVMs(c.runningVMsFromServer, runningVMsFromProcesses)
+}
+
+// unionRunningVMs joins the server's list with the process scan. A server that
+// does not answer means the process scan stands alone. An error from the scan
+// when the server did answer is returned, so the uninstall check fails closed.
+func unionRunningVMs(fromServer, fromProcesses func() ([]string, error)) ([]string, error) {
+	names, err := fromServer()
+	if err != nil {
+		return fromProcesses()
+	}
+	procs, err := fromProcesses()
+	if err != nil {
+		return nil, err
+	}
+	return append(names, procs...), nil
+}
+
+// runningVMsFromServer reads GET /api/vms and returns the names of the VMs
+// that have a live Tart process (see runningNames for the states counted).
+func (c *cli) runningVMsFromServer() ([]string, error) {
+	req, err := http.NewRequest(http.MethodGet, c.url+"/api/vms", nil)
+	if err != nil {
+		return nil, err
+	}
+	if key := auth.ReadControlKey(filepath.Dir(c.statePath)); key != "" {
+		req.Header.Set("X-Tart-Oven-Control", key)
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d from /api/vms", resp.StatusCode)
+	}
+	return runningNames(resp.Body)
+}
+
+// runningNames decodes a /api/vms reply and returns the names of the VMs that
+// have a live Tart process: state "running", "starting" or "stopping". A
+// "starting" or "stopping" VM still has its tart process, so the uninstall
+// check must see it. "stopped" and any other state do not count.
+func runningNames(body io.Reader) ([]string, error) {
+	var reply struct {
+		VMs []struct {
+			Name  string `json:"name"`
+			State string `json:"state"`
+		} `json:"vms"`
+	}
+	if err := json.NewDecoder(body).Decode(&reply); err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, vm := range reply.VMs {
+		switch vm.State {
+		case "running", "starting", "stopping":
+			names = append(names, vm.Name)
+		}
+	}
+	return names, nil
+}
+
+// tartRunPattern matches a command line that runs a VM: "tart run" as its own
+// word, whether tart is the app bundle's binary or a Homebrew one. "tartrun.txt"
+// and "tart runner" do not match. It is an extended regular expression for pgrep -f.
+const tartRunPattern = `(^|/)tart run( |$)`
+
+// runningVMsFromProcesses is the fallback without a server. It finds Tart
+// processes that run a VM. The VM names are not known, so each one is named by pid.
+func runningVMsFromProcesses() ([]string, error) {
+	out, err := exec.Command("pgrep", "-f", tartRunPattern).Output()
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 1 {
+			return nil, nil // pgrep found no match
+		}
+		return nil, err
+	}
+	return pidNames(string(out)), nil
+}
+
+// pidNames turns pgrep's output (one pid per line) into placeholder names.
+func pidNames(out string) []string {
+	var names []string
+	for _, pid := range strings.Fields(out) {
+		names = append(names, "(unnamed, pid "+pid+")")
+	}
+	return names
 }
 
 // listenAddr reads the configured listen address from state.json.

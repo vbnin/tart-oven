@@ -157,6 +157,7 @@
   .stat-label { font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: var(--grey); }
   .stat-val { font-size: 15.5px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text); }
   .mdm-label { font-size: 13px; color: var(--muted); margin-left: 4px; vertical-align: middle; }
+  .mdm-label.enrolling { color: var(--amber); font-weight: 600; }
   .mdm-url { font-size: 13px; color: var(--muted); font-family: ui-monospace, Menlo, Monaco, monospace; overflow: hidden; text-overflow: ellipsis; max-width: 185px; white-space: nowrap; }
   /* Theme switch: knob right + moon in dark mode, knob left + sun in light mode. */
   .theme-toggle {
@@ -3021,6 +3022,11 @@ function consoleURL(raw) {
 // Enrollment state for a guest. Never probed renders grey rather than red, so a VM
 // that has not been asked yet is never reported as unenrolled.
 function mdmCell(vm) {
+  // A running enroll task wins over every other state. The amber dot pulses.
+  if (vm.enrolling) {
+    return '<span class="ssh-dot amber" title="Enrollment is running"></span>' +
+      '<span class="mdm-label enrolling">Enrolling</span>';
+  }
   const checked = vm.mdmCheckedAt && !vm.mdmCheckedAt.startsWith("0001");
   if (!checked) {
     return '<span class="ssh-dot grey" title="MDM enrollment not checked yet"></span>';
@@ -4386,7 +4392,8 @@ const SORT_GETTERS = {
     access: vm => (vm.agentOk && isSet(vm.agentCheckedAt) ? 2 : 0) + (vm.sshOk && isSet(vm.sshCheckedAt) ? 1 : 0),
     info: vm => vm.info ? vm.info.toLowerCase() : null,
     internet: vm => !isSet(vm.internetCheckedAt) ? null : (vm.internetOk ? 1 : 0),
-    mdm: vm => !isSet(vm.mdmCheckedAt) ? null : (vm.mdmEnrolled ? 1 : 0),
+    // Enrolling (2) sorts above Enrolled (1) and Not enrolled (0), as in DroidYard.
+    mdm: vm => vm.enrolling ? 2 : !isSet(vm.mdmCheckedAt) ? null : (vm.mdmEnrolled ? 1 : 0),
     snapshots: vm => (vm.snapshots || []).length,
     lastRun: vm => timeOf(vm.lastRun),
     remaining: vm => vm.state === "running" ? timeOf(vm.stopAt) : null,

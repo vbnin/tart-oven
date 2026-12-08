@@ -5,7 +5,7 @@ package tartoven
 import "embed"
 
 // Version is the current release version of tart-oven.
-const Version = "2.4.2"
+const Version = "2.5.0"
 
 // Docs embeds README.md and CHANGELOG.md at build time.
 //

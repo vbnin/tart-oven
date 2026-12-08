@@ -133,6 +133,10 @@ func Run(statePath, listenOverride string) error {
 		return fmt.Errorf("HTTPS is enabled but cannot start: %w", err)
 	}
 	m.tlsActive = tlsConf != nil
+	ln, err := m.listenWithFallback(listenOverride != "")
+	if err != nil {
+		return err
+	}
 	scheme := "http"
 	if m.tlsActive {
 		scheme = "https"
@@ -151,9 +155,9 @@ func Run(statePath, listenOverride string) error {
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 	if m.tlsActive {
-		return srv.ListenAndServeTLS("", "")
+		return srv.ServeTLS(ln, "", "")
 	}
-	return srv.ListenAndServe()
+	return srv.Serve(ln)
 }
 
 // handler is the full request chain: CSRF guard, then the access token, then routes.

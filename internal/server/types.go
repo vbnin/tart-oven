@@ -357,6 +357,7 @@ type VM struct {
 	Template       bool `json:"template"`
 	Excluded       bool `json:"excluded"`
 	Busy           bool `json:"busy"`
+	Enrolling      bool `json:"enrolling,omitempty"` // computed, never persisted: an enroll task for this VM is running
 }
 
 // RunEvent is one entry in the run history: a VM that was turned on. StoppedAt

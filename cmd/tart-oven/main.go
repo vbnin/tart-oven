@@ -12,6 +12,28 @@ import (
 	"tart-oven/internal/server"
 )
 
+// uninstallWords splits the arguments of "uninstall" into the words the command
+// reads (--all, --yes, and anything else for the usage error) and the -state
+// flag with its value, which the flag set reads.
+func uninstallWords(args []string) (words, flagArgs []string) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "-state" || a == "--state":
+			flagArgs = append(flagArgs, a)
+			if i+1 < len(args) {
+				i++
+				flagArgs = append(flagArgs, args[i])
+			}
+		case strings.HasPrefix(a, "-state=") || strings.HasPrefix(a, "--state="):
+			flagArgs = append(flagArgs, a)
+		default:
+			words = append(words, a)
+		}
+	}
+	return words, flagArgs
+}
+
 func main() {
 	home, _ := os.UserHomeDir()
 	defaultState := filepath.Join(home, ".tart-oven", "state.json")
@@ -32,6 +54,10 @@ func main() {
 			n++
 		}
 		sub, args = args[:n], args[n:]
+	}
+	// `uninstall --all --yes`: those words go to the command, -state to the flags.
+	if cmd == "uninstall" {
+		sub, args = uninstallWords(args)
 	}
 
 	flags := flag.NewFlagSet("tart-oven", flag.ExitOnError)
